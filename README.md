@@ -9,7 +9,38 @@
 1. You pick an image in the browser.
 2. The browser computes a 256-bit perceptual hash (PDQ-style) locally. The image itself is never uploaded.
 3. Only the hash is sent to the API, which stores it and searches for near-duplicates using Hamming distance.
-4. When a match is registered, a simulated social platform is notified through signed webhooks (HMAC), with automatic retries on failure.
+4. When a case is registered or withdrawn, a simulated social platform is notified through signed webhooks (HMAC), with automatic retries on failure.
+
+## How it fits together
+
+```
+ browser ──hash──▶  API (Axum) ──▶ PostgreSQL        stores fingerprints, near-match search
+                     │
+                     └─ job ──▶ Redis ──▶ worker ──signed webhook──▶ mock platform
+                                 ▲          │                          (blocklist, upload checks,
+                                 └─ retry ◀─┘ on 5xx / network error     fails 20% on purpose)
+```
+
+1. `POST /api/hashes` saves the hash **and** queues a `hash.added` job in Redis, in one database transaction: if Redis is down, nothing is saved and the API answers `503`, so the platform never misses a case.
+2. `DELETE /api/hashes/{case_id}` does the same with a `hash.removed` job.
+3. The **worker** takes jobs out of Redis and POSTs them to the platform, signed with HMAC-SHA256.
+4. If the platform answers 5xx, 408 or 429, or can't be reached, the worker waits and tries again: 1s, 2s, 4s, 8s, 16s (doubling, capped at 60s, plus up to 20% random jitter). After 6 tries, or on any other 4xx, the job goes to a **dead-letter** list for a person to inspect.
+5. The **mock platform** checks the signature, ignores webhooks it has already processed (same idempotency key), and keeps a blocklist. Its `/uploads/check` endpoint tells you whether a new upload's fingerprint is within 31 bits of a blocked one.
+
+### Webhook format
+
+```http
+POST /webhooks/unseen
+content-type: application/json
+x-unseen-event: hash.added
+x-unseen-timestamp: 1765000000
+x-unseen-signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">
+idempotency-key: 9b2f...   (same on every retry of this event)
+
+{"id":"9b2f...","event":"hash.added","case_id":"5239...","hash":"<64 hex>","occurred_at":"2026-12-05T19:00:00Z"}
+```
+
+The receiver recomputes the HMAC with the shared `WEBHOOK_SECRET` and compares in constant time. The timestamp is signed too, and webhooks more than 5 minutes old are refused, so a captured request can't be replayed later. A duplicate gets `200 {"status":"duplicate"}` so the worker stops retrying, but is not applied twice. A late `hash.added` for a case that was already withdrawn is ignored, so retries arriving out of order can't re-block a withdrawn image.
 
 ## Tech stack
 
@@ -18,41 +49,104 @@
 | Frontend | React + TypeScript (in-browser hashing, Rust → WebAssembly planned) |
 | API | Rust, Axum |
 | Database | PostgreSQL (hash storage + Hamming-distance search) |
-| Queue / worker | Redis-backed webhook worker with retries |
-| Mock platform | Simulated social platform receiving signed webhooks |
+| Queue / worker | Redis list + sorted set for delayed retries, Rust worker with exponential backoff |
+| Mock platform | Rust/Axum service receiving HMAC-signed webhooks |
 | Infra | Docker Compose, GitHub Actions CI/CD |
+
+## Project layout
+
+| Folder | What it is |
+|---|---|
+| `api/` | The public API (`unseen-api`) |
+| `worker/` | The webhook worker (`unseen-worker`) |
+| `mock-platform/` | The pretend social network (`mock-platform`) |
+| `common/` | Code all three share: hash helpers, job format, signing, the Redis queue (`unseen-common`) |
+
+They are one Cargo **workspace**, so `cargo build` / `cargo test` in the repo root covers all of them.
 
 ## API
 
 | Method | Path | What it does |
 |---|---|---|
-| `GET` | `/health` | Checks the server and database are up |
-| `POST` | `/api/hashes` | Saves a hash `{ "hash": "<64 hex chars>" }`, returns `case_id` and a one-time `secret_key` |
+| `GET` | `/health` | Checks the server, database and Redis are up |
+| `POST` | `/api/hashes` | Saves a hash `{ "hash": "<64 hex chars>" }`, returns `case_id` and a one-time `secret_key`, queues `hash.added` |
 | `POST` | `/api/hashes/search` | Finds near-duplicates `{ "hash": "...", "max_distance": 31 }` |
-| `DELETE` | `/api/hashes/{case_id}` | Withdraws a case, needs header `x-secret-key` |
+| `DELETE` | `/api/hashes/{case_id}` | Withdraws a case, needs header `x-secret-key`, queues `hash.removed` |
 
 Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the secret key is stored. `/api/*` is rate limited per IP (burst of 10, then 2 per second) and returns `429` when exceeded.
+
+## Mock platform (port 9000)
+
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/webhooks/unseen` | Receives signed webhooks (`401` bad signature, `500` simulated outage) |
+| `POST` | `/uploads/check` | `{ "hash": "..." }` → `{ "blocked": true, "case_id": "...", "distance": 1 }` |
+| `GET` | `/blocklist` | Everything currently blocked |
+| `GET` | `/stats` | Counters: received, accepted, duplicates, rejected_signature, simulated_failures |
+| `GET` | `/health` | Liveness |
+
+It keeps everything in memory, so restarting it empties the blocklist.
 
 ## Run locally
 
 Needs Docker and Rust (stable).
 
-```bash
-cp .env.example .env          # PowerShell: Copy-Item .env.example .env
-docker compose up -d          # starts PostgreSQL 16
-cd api
-cargo run                     # API on http://localhost:8080, creates tables on start
-cargo test                    # unit tests
+```powershell
+Copy-Item .env.example .env    # then set WEBHOOK_SECRET to a long random string
+docker compose up -d           # starts PostgreSQL 16 (port 5433) and Redis 7 (port 6379)
 ```
+
+Then start each program in its own terminal, from the repo root:
+
+```powershell
+cargo run -p mock-platform     # http://localhost:9000
+cargo run -p unseen-worker     # delivers webhooks, Ctrl+C stops it after the current job
+cargo run -p unseen-api        # http://localhost:8080, creates tables on start
+```
+
+Try it:
+
+```powershell
+$hash = -join ((1..32) | ForEach-Object { '{0:x2}' -f (Get-Random -Max 256) })
+$case = Invoke-RestMethod -Method Post http://localhost:8080/api/hashes -ContentType application/json -Body (@{ hash = $hash } | ConvertTo-Json)
+Start-Sleep 5   # give the worker a moment (longer if the platform "fails")
+Invoke-RestMethod -Method Post http://localhost:9000/uploads/check -ContentType application/json -Body (@{ hash = $hash } | ConvertTo-Json)
+Invoke-RestMethod http://localhost:9000/stats
+Invoke-RestMethod -Method Delete "http://localhost:8080/api/hashes/$($case.case_id)" -Headers @{ 'x-secret-key' = $case.secret_key }
+```
+
+Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `will retry ... wait_ms=1069` and succeed a few seconds later. Inspect failed jobs with `docker exec unseen-redis redis-cli LRANGE unseen:dead 0 -1`.
+
+## Tests
+
+```powershell
+cargo test                       # unit tests + tests that need no database (39 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (51 tests)
+```
+
+| Where | What it covers |
+|---|---|
+| `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
+| `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
+| `mock-platform` | Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
+| `api` (needs Postgres + Redis) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis |
+
+Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
+
+## Known limits (fine for a demo)
+
+- A job is removed from Redis when the worker starts sending it. If the worker process is killed mid-request, that one job is lost. A production version would use a "processing" list (`BLMOVE`) or Redis Streams with acknowledgements.
+- If Redis accepts the job but the database commit then fails, the platform receives a webhook for a case that doesn't exist. The transactional outbox pattern would close that gap.
+- The mock platform keeps its blocklist in memory.
 
 ## Status
 
 🚧 Work in progress.
 
 - [x] Week 1: Axum API + PostgreSQL in Docker, store hashes, near-match search, rate limiting
-- [ ] Week 2: Mock platform + signed webhook worker with retries
+- [x] Week 2: Redis job queue, signed webhook worker with retries, mock platform, tests
 - [ ] Week 3: React page with in-browser hashing
-- [ ] Week 4: Deploy, tests, CI, docs
+- [ ] Week 4: Deploy, CI, docs
 
 Demo only: not connected to real platforms, test images only.
 
