@@ -29,9 +29,8 @@ pub fn normalize_hash(input: &str) -> Result<String, String> {
 }
 
 /// Count how many bits differ between two hex hashes (the Hamming distance).
-/// The database does this for search; this Rust version is used in tests
-/// and is handy for understanding what the SQL does.
-#[allow(dead_code)] // used by tests now; the hash checker will use it later
+/// The database does this for search; the mock platform uses this Rust version
+/// to check uploads against its blocklist.
 pub fn hamming_distance(a: &str, b: &str) -> Option<u32> {
     let a = hex::decode(a).ok()?;
     let b = hex::decode(b).ok()?;

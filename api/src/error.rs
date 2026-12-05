@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use unseen_common::queue::QueueError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -21,6 +22,11 @@ pub enum ApiError {
     /// Something failed in the database (HTTP 500).
     #[error("database error")]
     Database(#[from] sqlx::Error),
+
+    /// Redis is unreachable, so the platform can't be told (HTTP 503).
+    /// Nothing is saved in this case, so it is safe to simply try again.
+    #[error("could not queue the platform notification, please try again")]
+    Queue(#[from] QueueError),
 }
 
 impl IntoResponse for ApiError {
@@ -32,6 +38,10 @@ impl IntoResponse for ApiError {
                 // Log the real cause on the server, but don't leak it to clients.
                 tracing::error!(error = %e, "database error");
                 StatusCode::INTERNAL_SERVER_ERROR
+            }
+            ApiError::Queue(e) => {
+                tracing::error!(error = %e, "queue error");
+                StatusCode::SERVICE_UNAVAILABLE
             }
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()

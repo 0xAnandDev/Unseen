@@ -1,0 +1,35 @@
+# One "workspace" holds all the Rust programs, so they share versions and one build folder.
+#   common         - code shared by everyone: hash helpers, the job format, webhook signing, the Redis queue
+#   api            - the public HTTP API (Week 1), now also puts a job in Redis for every change
+#   worker         - takes jobs out of Redis and delivers them as signed webhooks, with retries
+#   mock-platform  - a pretend social network that receives the webhooks and blocks matching uploads
+[workspace]
+resolver = "3"
+members = ["common", "api", "worker", "mock-platform"]
+
+[workspace.dependencies]
+unseen-common = { path = "common" }
+mock-platform = { path = "mock-platform" }
+
+axum = "0.8"
+chrono = { version = "0.4.45", features = ["serde"] }
+dotenvy = "0.15.7"
+hex = "0.4.3"
+hmac = "0.12"
+http-body-util = "0.1"
+rand = "0.9"
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+# No TLS: the worker only talks to the mock platform over plain http on your machine.
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate", "macros"] }
+thiserror = "2.0.21"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower_governor = "0.8"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.2", features = ["v4", "serde"] }

@@ -10,21 +10,25 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use unseen_common::hash::{DEFAULT_MAX_DISTANCE, MAX_DISTANCE, normalize_hash};
+use unseen_common::job::{Event, Job};
 use uuid::Uuid;
 
+use crate::AppState;
 use crate::error::ApiError;
-use crate::hash::{DEFAULT_MAX_DISTANCE, MAX_DISTANCE, normalize_hash};
 
 /// How many matches a search returns at most.
 const SEARCH_LIMIT: i64 = 10;
 
 // ---------- GET /health ----------
 
-/// "Are you alive?" Also checks the database answers.
-pub async fn health(State(pool): State<PgPool>) -> Result<Json<Value>, ApiError> {
-    sqlx::query("SELECT 1").execute(&pool).await?;
-    Ok(Json(json!({ "status": "ok", "database": "ok" })))
+/// "Are you alive?" Also checks the database and Redis answer.
+pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    state.queue.ping().await?;
+    Ok(Json(
+        json!({ "status": "ok", "database": "ok", "redis": "ok" }),
+    ))
 }
 
 // ---------- POST /api/hashes ----------
@@ -42,9 +46,10 @@ pub struct Submitted {
     created_at: DateTime<Utc>,
 }
 
-/// Save a fingerprint. Returns a case ID plus a secret key.
+/// Save a fingerprint and queue a `hash.added` webhook for the platform.
+/// Returns a case ID plus a secret key.
 pub async fn submit_hash(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     Json(body): Json<SubmitHash>,
 ) -> Result<(StatusCode, Json<Submitted>), ApiError> {
     let hash = normalize_hash(&body.hash).map_err(ApiError::BadRequest)?;
@@ -52,6 +57,10 @@ pub async fn submit_hash(
     let case_id = Uuid::new_v4();
     let secret_key = new_secret_key();
 
+    // A transaction: the row is only really saved at `commit()`. If queueing the
+    // job fails first, the transaction is dropped and the insert is undone, so we
+    // never keep a case the platform was never told about.
+    let mut tx = state.pool.begin().await?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         r#"
         INSERT INTO hashes (case_id, hash_hex, hash_bits, secret_hash)
@@ -62,13 +71,23 @@ pub async fn submit_hash(
     .bind(case_id)
     .bind(&hash)
     .bind(sha256_hex(&secret_key))
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await?;
+
+    state
+        .queue
+        .push(&Job::new(Event::HashAdded, case_id, &hash))
+        .await?;
+    tx.commit().await?;
 
     tracing::info!(%case_id, "new case submitted");
     Ok((
         StatusCode::CREATED,
-        Json(Submitted { case_id, secret_key, created_at }),
+        Json(Submitted {
+            case_id,
+            secret_key,
+            created_at,
+        }),
     ))
 }
 
@@ -96,7 +115,7 @@ pub struct SearchResult {
 
 /// "Have we seen this?" Finds stored hashes that are the same or almost the same.
 pub async fn search_hash(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     Json(body): Json<SearchQuery>,
 ) -> Result<Json<SearchResult>, ApiError> {
     let hash = normalize_hash(&body.hash).map_err(ApiError::BadRequest)?;
@@ -124,7 +143,7 @@ pub async fn search_hash(
     .bind(&hash)
     .bind(max_distance)
     .bind(SEARCH_LIMIT)
-    .fetch_all(&pool)
+    .fetch_all(&state.pool)
     .await?;
 
     Ok(Json(SearchResult {
@@ -136,9 +155,10 @@ pub async fn search_hash(
 
 // ---------- DELETE /api/hashes/{case_id} ----------
 
-/// Withdraw a case. Needs the secret key in the `x-secret-key` header.
+/// Withdraw a case and queue a `hash.removed` webhook.
+/// Needs the secret key in the `x-secret-key` header.
 pub async fn withdraw_hash(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     Path(case_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
@@ -147,17 +167,28 @@ pub async fn withdraw_hash(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| ApiError::BadRequest("missing x-secret-key header".into()))?;
 
-    let deleted = sqlx::query("DELETE FROM hashes WHERE case_id = $1 AND secret_hash = $2")
-        .bind(case_id)
-        .bind(sha256_hex(key))
-        .execute(&pool)
-        .await?
-        .rows_affected();
+    // Same idea as submit: the delete only sticks if the job was queued.
+    let mut tx = state.pool.begin().await?;
+    let deleted: Option<String> = sqlx::query_scalar(
+        "DELETE FROM hashes WHERE case_id = $1 AND secret_hash = $2 RETURNING hash_hex",
+    )
+    .bind(case_id)
+    .bind(sha256_hex(key))
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if deleted == 0 {
+    let Some(hash) = deleted else {
         // Same answer for "no such case" and "wrong key", so nobody can probe for valid IDs.
-        return Err(ApiError::NotFound("case not found or wrong secret key".into()));
-    }
+        return Err(ApiError::NotFound(
+            "case not found or wrong secret key".into(),
+        ));
+    };
+    state
+        .queue
+        .push(&Job::new(Event::HashRemoved, case_id, hash))
+        .await?;
+    tx.commit().await?;
+
     tracing::info!(%case_id, "case withdrawn");
     Ok(StatusCode::NO_CONTENT)
 }

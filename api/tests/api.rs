@@ -1,0 +1,209 @@
+//! API integration tests: the real app against the real Postgres and Redis.
+//!
+//! Start both first (`docker compose up -d`), then run `cargo test -- --ignored`.
+//! Settings come from the `.env` file at the repo root. Each test uses its own
+//! Redis key prefix, so it never touches the queue a running worker reads.
+
+use std::net::SocketAddr;
+
+use axum::{
+    Router,
+    body::Body,
+    extract::ConnectInfo,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+use unseen_api::{AppState, app};
+use unseen_common::{
+    job::Event,
+    queue::{Queue, QueueSizes},
+};
+use uuid::Uuid;
+
+async fn setup() -> (Router, Queue) {
+    dotenvy::dotenv().ok();
+    let db = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
+    let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&db)
+        .await
+        .expect("Postgres must be running");
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let queue = Queue::connect(&redis, &format!("unseen-test-{}", Uuid::new_v4()))
+        .await
+        .expect("Redis must be running");
+    (
+        app(AppState {
+            pool,
+            queue: queue.clone(),
+        }),
+        queue,
+    )
+}
+
+async fn call(app: &Router, mut req: Request<Body>) -> (StatusCode, Value) {
+    // The rate limiter needs to know the caller's IP; pretend we're localhost.
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn post(path: &str, body: Value) -> Request<Body> {
+    Request::post(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn withdraw(case_id: &str, key: &str) -> Request<Body> {
+    Request::delete(format!("/api/hashes/{case_id}"))
+        .header("x-secret-key", key)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// A random hash, so tests never collide with each other or old data.
+fn random_hash() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn health_checks_database_and_redis() {
+    let (app, _) = setup().await;
+    let (status, body) = call(&app, Request::get("/health").body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({ "status": "ok", "database": "ok", "redis": "ok" })
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn submitting_a_hash_queues_a_hash_added_job() {
+    let (app, queue) = setup().await;
+    let hash = random_hash();
+
+    let (status, body) = call(
+        &app,
+        post("/api/hashes", json!({ "hash": hash.to_uppercase() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let job = queue.pop().await.unwrap().expect("a job was queued");
+    assert_eq!(job.payload.event, Event::HashAdded);
+    assert_eq!(job.payload.case_id.to_string(), body["case_id"]);
+    assert_eq!(
+        job.payload.hash, hash,
+        "the queued hash is the normalised (lowercase) one"
+    );
+    assert_eq!(job.attempt, 0);
+    assert_eq!(queue.pop().await.unwrap(), None, "exactly one job");
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn withdrawing_queues_a_hash_removed_job() {
+    let (app, queue) = setup().await;
+    let hash = random_hash();
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": hash }))).await;
+    let case_id = created["case_id"].as_str().unwrap();
+    queue.pop().await.unwrap(); // the "added" job
+
+    let (status, _) = call(
+        &app,
+        withdraw(case_id, created["secret_key"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let job = queue.pop().await.unwrap().expect("a job was queued");
+    assert_eq!(job.payload.event, Event::HashRemoved);
+    assert_eq!(job.payload.case_id.to_string(), case_id);
+    assert_eq!(
+        job.payload.hash, hash,
+        "the platform needs to know which hash to unblock"
+    );
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn failed_requests_queue_nothing() {
+    let (app, queue) = setup().await;
+
+    // Invalid hash.
+    let (status, _) = call(&app, post("/api/hashes", json!({ "hash": "xyz" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Wrong secret key.
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": random_hash() }))).await;
+    queue.pop().await.unwrap();
+    let (status, _) = call(
+        &app,
+        withdraw(created["case_id"].as_str().unwrap(), "wrong"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Unknown case.
+    let (status, _) = call(&app, withdraw(&Uuid::new_v4().to_string(), "x")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        queue.sizes().await.unwrap(),
+        QueueSizes {
+            pending: 0,
+            retry: 0,
+            dead: 0
+        }
+    );
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn search_still_finds_near_duplicates() {
+    let (app, queue) = setup().await;
+    let hash = random_hash();
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": hash }))).await;
+
+    // Flip the lowest bit of the last hex digit: 1 bit away.
+    let last = u8::from_str_radix(&hash[63..], 16).unwrap() ^ 1;
+    let near = format!("{}{:x}", &hash[..63], last);
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/hashes/search",
+            json!({ "hash": near, "max_distance": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["matched"], false,
+        "max_distance 0 needs an exact match"
+    );
+
+    let (_, body) = call(&app, post("/api/hashes/search", json!({ "hash": near }))).await;
+    let hit = body["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["case_id"] == created["case_id"]);
+    assert_eq!(hit.expect("found")["distance"], 1);
+    queue.clear().await.unwrap();
+}
