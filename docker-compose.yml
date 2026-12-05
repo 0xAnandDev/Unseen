@@ -1,5 +1,6 @@
-# Week 1: just the database. The API runs on your machine with `cargo run`.
-# Later weeks add Redis, the worker, the mock platform and the website here.
+# The services Unseen needs: PostgreSQL (stores fingerprints) and Redis (the job queue).
+# The API, the worker and the mock platform run on your machine with `cargo run`.
+# Week 3-4 add the website and Dockerfiles for the Rust programs here.
 services:
   db:
     image: postgres:16            # needs version 14+ for bit_count()
@@ -17,5 +18,20 @@ services:
       interval: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: unseen-redis
+    # --appendonly yes writes every change to disk, so queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
 volumes:
   pgdata:
+  redisdata:
