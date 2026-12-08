@@ -2,7 +2,7 @@
 
 **Privacy-preserving image takedown demo. Your photo never leaves your device, only its fingerprint does.**
 
-> ⚠️ This is a portfolio demo inspired by StopNCII. It is not connected to any real platform and uses test images only.
+> ⚠️ Portfolio demo of privacy-preserving image matching. It is not connected to any real platform and uses test images only.
 
 ## What it does
 
@@ -10,6 +10,21 @@
 2. The browser computes a 256-bit perceptual hash (PDQ-style) locally. The image itself is never uploaded.
 3. Only the hash is sent to the API, which stores it and searches for near-duplicates using Hamming distance.
 4. When a case is registered or withdrawn, a simulated social platform is notified through signed webhooks (HMAC), with automatic retries on failure.
+
+## How well matching works
+
+Two pictures count as the same when at most 31 of the 256 fingerprint bits differ. Measured with the website's built-in sample photo (the "See it work" panel shows these live):
+
+| Edit | Bits that differ | Blocked? |
+|---|---|---|
+| None (same file) | 0 | Yes |
+| Re-saved as low-quality JPEG | 2 | Yes |
+| Resized to 50% | 14 | Yes |
+| Black and white, brighter | 16 | Yes |
+| Cropped 2% on each side | 44 | **No** |
+| Mirrored | 124 | **No** |
+
+On real test photos, resizing, JPEG re-saving, brightness, black and white and light blur changed 0 to 4 bits. **Crops, mirror images and rotations are not caught.** That is a limit of PDQ-style perceptual hashes, not a bug. Hashing all 8 flipped and rotated versions would cover mirrors and rotations; crops need a different technique.
 
 ## How it fits together
 

@@ -1,9 +1,9 @@
 /**
  * Edited copies of a picture, made in the browser, to show honestly what the
- * fingerprint survives and what it doesn't. Measured on Week 3 test photos:
- * resizing, JPEG re-saving, brightness, black and white and light blur change
- * 0 to 4 of the 256 bits; a 2% crop changes about 44 (over the 31-bit
- * threshold); mirroring or rotating changes about half the bits.
+ * fingerprint survives and what it doesn't. On test photos, resizing, JPEG
+ * re-saving, brightness, black and white and light blur change 0 to 4 of the
+ * 256 bits (up to 16 on the drawn sample photo); a 2% crop changes about 44,
+ * over the 31-bit threshold; mirroring or rotating changes about half the bits.
  */
 import { hashCanvas, type HashedImage } from "./hashImage";
 

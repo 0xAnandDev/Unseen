@@ -220,7 +220,7 @@ export default function App() {
       <Compare />
 
       <footer>
-        Portfolio demo inspired by StopNCII. Not connected to any real platform. Use test images only. MIT licence.
+        Portfolio demo of privacy-preserving image matching. Not connected to any real platform. Use test images only. MIT licence.
       </footer>
     </div>
   );
