@@ -16,14 +16,25 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
-use unseen_api::{AppState, app};
+use unseen_api::{AppState, DemoLinks, app};
 use unseen_common::{
+    delivery_log::Stage,
     job::Event,
     queue::{Queue, QueueSizes},
 };
 use uuid::Uuid;
 
+const TEST_TOKEN: &str = "test-internal-token";
+
 async fn setup() -> (Router, Queue) {
+    setup_with(DemoLinks {
+        internal_token: Some(TEST_TOKEN.into()),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn setup_with(demo: DemoLinks) -> (Router, Queue) {
     dotenvy::dotenv().ok();
     let db = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
     let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
@@ -40,6 +51,7 @@ async fn setup() -> (Router, Queue) {
         app(AppState {
             pool,
             queue: queue.clone(),
+            demo,
         }),
         queue,
     )
@@ -206,4 +218,152 @@ async fn search_still_finds_near_duplicates() {
         .find(|m| m["case_id"] == created["case_id"]);
     assert_eq!(hit.expect("found")["distance"], 1);
     queue.clear().await.unwrap();
+}
+
+fn get(path: &str) -> Request<Body> {
+    Request::get(path).body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn delivery_history_starts_with_queued() {
+    let (app, queue) = setup().await;
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": random_hash() }))).await;
+    let case_id = created["case_id"].as_str().unwrap();
+
+    let (status, body) = call(&app, get(&format!("/api/hashes/{case_id}/deliveries"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["case_id"], case_id);
+    let list = body["deliveries"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["event"], "hash.added");
+    assert_eq!(
+        list[0]["stage"],
+        serde_json::to_value(Stage::Queued).unwrap()
+    );
+
+    // An unknown case simply has no history.
+    let (status, body) = call(
+        &app,
+        get(&format!("/api/hashes/{}/deliveries", Uuid::new_v4())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deliveries"], json!([]));
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn active_hashes_need_the_internal_token() {
+    let (app, queue) = setup().await;
+    let hash = random_hash();
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": hash }))).await;
+    let case_id = created["case_id"].as_str().unwrap();
+
+    let with_token = |token: &str| {
+        Request::get("/internal/active-hashes")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _) = call(&app, get("/internal/active-hashes")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no token");
+    let (status, _) = call(&app, with_token("wrong")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "wrong token");
+
+    let (status, body) = call(&app, with_token(TEST_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let mine = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case_id"] == case_id);
+    assert_eq!(mine.expect("listed")["hash"], hash);
+
+    // Withdrawn cases are no longer listed.
+    call(
+        &app,
+        withdraw(case_id, created["secret_key"].as_str().unwrap()),
+    )
+    .await;
+    let (_, body) = call(&app, with_token(TEST_TOKEN)).await;
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["case_id"] == case_id)
+    );
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn active_hashes_are_off_without_a_configured_token() {
+    let (app, _) = setup_with(DemoLinks::default()).await;
+    let req = Request::get("/internal/active-hashes")
+        .header("authorization", "Bearer ")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(&app, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn upload_check_is_passed_to_the_platform() {
+    // Without a platform configured, the demo endpoint says so.
+    let (app, _) = setup().await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/demo/upload-check",
+            json!({ "hashes": [random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().unwrap().contains("PLATFORM_URL"));
+
+    // With a real mock platform running on a free port.
+    let platform = mock_platform::app(mock_platform::Config {
+        secret: b"unused".to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, platform).await.unwrap() });
+
+    let (app, _) = setup_with(DemoLinks {
+        platform_url: Some(format!("http://{addr}")),
+        ..DemoLinks::from_env()
+    })
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/demo/upload-check",
+            json!({ "hashes": [random_hash(), random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "one answer per hash, in order");
+    assert!(
+        results.iter().all(|r| r["blocked"] == false),
+        "nothing is blocked on a fresh platform"
+    );
+
+    // Bad input is refused before anything is sent.
+    for bad in [
+        json!({ "hashes": ["nope"] }),
+        json!({ "hashes": [] }),
+        json!({ "hashes": vec![random_hash(); 11] }),
+    ] {
+        let (status, _) = call(&app, post("/api/demo/upload-check", bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }

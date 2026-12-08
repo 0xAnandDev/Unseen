@@ -4,7 +4,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
-use unseen_api::{AppState, app};
+use unseen_api::{AppState, DemoLinks, app};
 use unseen_common::queue::Queue;
 
 #[tokio::main]
@@ -49,7 +49,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `with_connect_info` gives the rate limiter each caller's IP address.
     axum::serve(
         listener,
-        app(AppState { pool, queue }).into_make_service_with_connect_info::<SocketAddr>(),
+        app(AppState {
+            pool,
+            queue,
+            demo: DemoLinks::from_env(),
+        })
+        .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())

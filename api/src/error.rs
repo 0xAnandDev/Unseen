@@ -19,6 +19,10 @@ pub enum ApiError {
     #[error("{0}")]
     NotFound(String),
 
+    /// A service this endpoint needs is missing or not answering (HTTP 503).
+    #[error("{0}")]
+    Unavailable(String),
+
     /// Something failed in the database (HTTP 500).
     #[error("database error")]
     Database(#[from] sqlx::Error),
@@ -34,6 +38,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Database(e) => {
                 // Log the real cause on the server, but don't leak it to clients.
                 tracing::error!(error = %e, "database error");
