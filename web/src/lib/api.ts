@@ -90,3 +90,31 @@ export async function checkHealth(): Promise<boolean> {
     return false;
   }
 }
+
+export type DeliveryStage = "queued" | "delivered" | "retrying" | "failed";
+
+export interface DeliveryEntry {
+  event: "hash.added" | "hash.removed";
+  stage: DeliveryStage;
+  attempt: number;
+  detail?: string;
+  retry_in_ms?: number;
+  at: string;
+}
+
+/** GET /api/hashes/{case_id}/deliveries: what happened to this case's webhooks so far. */
+export const getDeliveries = (caseId: string) =>
+  call<{ case_id: string; deliveries: DeliveryEntry[] }>(`/api/hashes/${encodeURIComponent(caseId)}/deliveries`, {
+    cache: "no-store",
+  }).then((r) => r.deliveries);
+
+export interface UploadCheck {
+  blocked: boolean;
+  case_id: string | null;
+  distance: number | null;
+  max_distance: number;
+}
+
+/** POST /api/demo/upload-check: would the mock platform block uploads with these fingerprints? One answer per hash, in order. */
+export const checkUploads = (hashes: string[]) =>
+  call<{ results: UploadCheck[] }>("/api/demo/upload-check", json({ hashes })).then((r) => r.results);

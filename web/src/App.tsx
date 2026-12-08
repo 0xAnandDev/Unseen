@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { CopyButton } from "./components/CopyButton";
+import { DemoPanel } from "./components/DemoPanel";
 import { ImagePicker } from "./components/ImagePicker";
 import { useApiHealth, useObjectUrl, useOnline } from "./hooks";
 import { searchHash, submitHash, withdrawCase, type SearchResult, type Submitted } from "./lib/api";
@@ -212,6 +213,8 @@ export default function App() {
           )}
         </section>
       )}
+
+      <DemoPanel photo={hashed ? file : null} />
 
       <Withdraw initialCase={submitted} onWithdrawn={(id) => submitted?.case_id === id && setSubmitted(null)} />
       <Compare />

@@ -20,7 +20,12 @@ export async function hashImageFile(file: File): Promise<HashedImage> {
     throw new Error("That file is not an image.");
   }
   const started = performance.now();
+  const canvas = await fileToCanvas(file);
+  return { ...hashCanvas(canvas), ms: performance.now() - started };
+}
 
+/** Decode an image file into a canvas, at most MAX_SIDE pixels per side, on white. */
+export async function fileToCanvas(file: File): Promise<HTMLCanvasElement> {
   // Decode the image (JPEG, PNG, WebP...). Phone photos are turned the right way up.
   let bitmap: ImageBitmap;
   try {
@@ -28,26 +33,43 @@ export async function hashImageFile(file: File): Promise<HashedImage> {
   } catch {
     throw new Error("This browser could not open that image. Try a JPEG or PNG.");
   }
+  const canvas = drawScaled(bitmap, bitmap.width, bitmap.height);
+  bitmap.close();
+  return canvas;
+}
 
-  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-  const width = Math.max(1, Math.round(bitmap.width * scale));
-  const height = Math.max(1, Math.round(bitmap.height * scale));
+/** Hash whatever is on a canvas (shrunk to MAX_SIDE first if bigger). */
+export function hashCanvas(source: HTMLCanvasElement): HashedImage {
+  const started = performance.now();
+  const canvas =
+    Math.max(source.width, source.height) > MAX_SIDE ? drawScaled(source, source.width, source.height) : source;
+  const ctx = context(canvas);
+  const { width, height } = canvas;
+  const { data } = ctx.getImageData(0, 0, width, height);
+  const result = pdqFromLuma(rgbaToLuma(data, width, height), width, height);
+  return { ...result, ms: performance.now() - started, width, height };
+}
+
+function drawScaled(source: CanvasImageSource, srcWidth: number, srcHeight: number): HTMLCanvasElement {
+  const scale = Math.min(1, MAX_SIDE / Math.max(srcWidth, srcHeight));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("Canvas is not available in this browser.");
+  const ctx = context(canvas);
   // Transparent areas count as white, so a PNG with a see-through
   // background hashes the same as the same picture on white.
   ctx.fillStyle = "#fff";
   ctx.fillRect(0, 0, width, height);
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
+  ctx.drawImage(source, 0, 0, width, height);
+  return canvas;
+}
 
-  const { data } = ctx.getImageData(0, 0, width, height);
-  const result = pdqFromLuma(rgbaToLuma(data, width, height), width, height);
-
-  return { ...result, ms: performance.now() - started, width, height };
+function context(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("Canvas is not available in this browser.");
+  return ctx;
 }
