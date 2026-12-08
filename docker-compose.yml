@@ -1,6 +1,9 @@
-# The services Unseen needs: PostgreSQL (stores fingerprints) and Redis (the job queue).
-# The API, the worker and the mock platform run on your machine with `cargo run`.
-# Week 3-4 add the website and Dockerfiles for the Rust programs here.
+# Everything Unseen needs, in one file.
+#
+#   docker compose up -d db redis     just the databases (for `cargo run` and `npm run dev`)
+#   docker compose up --build         the whole stack: website on http://localhost:5173
+#
+# WEBHOOK_SECRET is read from your .env file (copy .env.example first).
 services:
   db:
     image: postgres:16            # needs version 14+ for bit_count()
@@ -31,6 +34,51 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       retries: 10
+
+  # The three Rust programs share one image (see Dockerfile).
+  api:
+    build: .
+    image: unseen-backend
+    command: ["unseen-api"]
+    environment:
+      DATABASE_URL: postgres://unseen:unseen@db:5432/unseen
+      REDIS_URL: redis://redis:6379
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    build: .                      # same image as the api, already cached
+    image: unseen-backend
+    command: ["unseen-worker"]
+    environment:
+      REDIS_URL: redis://redis:6379
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}
+      PLATFORM_WEBHOOK_URL: http://mock-platform:9000/webhooks/unseen
+    depends_on:
+      redis: { condition: service_healthy }
+      mock-platform: { condition: service_started }
+
+  mock-platform:
+    build: .
+    image: unseen-backend
+    command: ["mock-platform"]
+    environment:
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}
+      MOCK_PLATFORM_PORT: "9000"
+      MOCK_FAILURE_RATE: ${MOCK_FAILURE_RATE:-0.2}
+    ports:
+      - "9000:9000"
+
+  web:
+    build: ./web
+    ports:
+      - "5173:80"
+    depends_on:
+      api: { condition: service_started }
 
 volumes:
   pgdata:
