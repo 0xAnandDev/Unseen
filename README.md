@@ -61,8 +61,9 @@ The receiver recomputes the HMAC with the shared `WEBHOOK_SECRET` and compares i
 | `worker/` | The webhook worker (`unseen-worker`) |
 | `mock-platform/` | The pretend social network (`mock-platform`) |
 | `common/` | Code all three share: hash helpers, job format, signing, the Redis queue (`unseen-common`) |
+| `web/` | The website: React + TypeScript, hashes photos in the browser (see [web/README.md](web/README.md)) |
 
-They are one Cargo **workspace**, so `cargo build` / `cargo test` in the repo root covers all of them.
+The four Rust folders are one Cargo **workspace**, so `cargo build` / `cargo test` in the repo root covers all of them. One `Dockerfile` builds all three Rust programs into a single image.
 
 ## API
 
@@ -89,11 +90,25 @@ It keeps everything in memory, so restarting it empties the blocklist.
 
 ## Run locally
 
+### Everything at once (Docker only)
+
+Needs Docker Desktop. No Rust or Node install required.
+
+```powershell
+Copy-Item .env.example .env    # then set WEBHOOK_SECRET to a long random string
+docker compose up --build      # first build takes a few minutes
+```
+
+Open http://localhost:5173. The API is on port 8080 and the mock platform on port 9000. Stop with Ctrl+C, or `docker compose down` (add `-v` to also wipe the database).
+
+### Each program separately (for development)
+
+
 Needs Docker and Rust (stable).
 
 ```powershell
 Copy-Item .env.example .env    # then set WEBHOOK_SECRET to a long random string
-docker compose up -d           # starts PostgreSQL 16 (port 5433) and Redis 7 (port 6379)
+docker compose up -d db redis  # starts PostgreSQL 16 (port 5433) and Redis 7 (port 6379)
 ```
 
 Then start each program in its own terminal, from the repo root:
@@ -102,6 +117,7 @@ Then start each program in its own terminal, from the repo root:
 cargo run -p mock-platform     # http://localhost:9000
 cargo run -p unseen-worker     # delivers webhooks, Ctrl+C stops it after the current job
 cargo run -p unseen-api        # http://localhost:8080, creates tables on start
+cd web; npm install; npm run dev   # http://localhost:5173 (npm install the first time only)
 ```
 
 Try it:
@@ -122,6 +138,7 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ```powershell
 cargo test                       # unit tests + tests that need no database (39 tests)
 cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (51 tests)
+cd web; npm test                 # the in-browser hashing, checked bit-for-bit against Meta's PDQ (13 tests)
 ```
 
 | Where | What it covers |
@@ -145,7 +162,7 @@ Tests that need Redis use their own random key prefix, so they never touch the q
 
 - [x] Week 1: Axum API + PostgreSQL in Docker, store hashes, near-match search, rate limiting
 - [x] Week 2: Redis job queue, signed webhook worker with retries, mock platform, tests
-- [ ] Week 3: React page with in-browser hashing
+- [x] Week 3: React page with in-browser hashing
 - [ ] Week 4: Deploy, CI, docs
 
 Demo only: not connected to real platforms, test images only.
