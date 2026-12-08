@@ -22,7 +22,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.2);
+    // MOCK_PLATFORM_PORT, or PORT when a host sets that.
     let port: u16 = std::env::var("MOCK_PLATFORM_PORT")
+        .or_else(|_| std::env::var("PORT"))
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(9000);

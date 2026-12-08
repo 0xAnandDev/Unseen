@@ -37,7 +37,7 @@ async function call<T>(path: string, init: RequestInit): Promise<T> {
     res = await fetch(BASE + path, init);
   } catch {
     throw new ApiError(
-      "Can't reach the API. Is it running? (cd api, then cargo run)",
+      "Can't reach the API. Is it running? (run: cargo run -p unseen-api)",
       0,
     );
   }
@@ -50,7 +50,7 @@ async function call<T>(path: string, init: RequestInit): Promise<T> {
     }
     if (res.status >= 500 && body === null) {
       // The Vite proxy answers 500 with no JSON when the API is down.
-      throw new ApiError("Can't reach the API. Is it running? (cd api, then cargo run)", res.status);
+      throw new ApiError("Can't reach the API. Is it running? (run: cargo run -p unseen-api)", res.status);
     }
     const message =
       body && typeof body === "object" && "error" in body && typeof body.error === "string"

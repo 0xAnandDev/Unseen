@@ -25,14 +25,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "worker started, waiting for jobs (Ctrl+C to stop)"
     );
 
-    // Ctrl+C flips this to true; the worker finishes the current job and stops.
+    // Ctrl+C (or a stop from Docker/the host, SIGTERM) flips this to true;
+    // the worker finishes the current job and stops.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        stop_requested().await;
         tracing::info!("stopping after the current job...");
         let _ = stop_tx.send(true);
     });
 
     Worker::new(queue, config).run(stop_rx).await;
     Ok(())
+}
+
+/// Wait for Ctrl+C, or on Linux also SIGTERM, which is how Docker and hosts ask a program to stop.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("can listen for SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
