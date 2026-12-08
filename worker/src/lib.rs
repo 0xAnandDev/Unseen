@@ -15,6 +15,7 @@ use chrono::Utc;
 use rand::Rng;
 use tokio::sync::watch;
 use unseen_common::{
+    delivery_log::{DeliveryLogEntry, Stage},
     job::WebhookPayload,
     queue::{Queue, QueueError},
     signing::{EVENT_HEADER, IDEMPOTENCY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, sign},
@@ -152,13 +153,16 @@ impl Worker {
         let id = job.payload.id;
         let event = job.payload.event.as_str();
 
-        match deliver(&self.client, &self.config, &job.payload).await {
+        let entry = |stage| DeliveryLogEntry::new(job.payload.event, stage, job.attempt);
+        let log_entry = match deliver(&self.client, &self.config, &job.payload).await {
             Outcome::Delivered => {
                 tracing::info!(%id, event, attempt = job.attempt, "webhook delivered");
+                entry(Stage::Delivered)
             }
             Outcome::Fail(reason) => {
                 tracing::error!(%id, event, %reason, "webhook failed for good, moved to dead letters");
                 self.queue.dead_letter(&job, &reason).await?;
+                entry(Stage::Failed).detail(reason)
             }
             Outcome::Retry(reason) if job.attempt >= self.config.max_attempts => {
                 let reason = format!(
@@ -167,6 +171,7 @@ impl Worker {
                 );
                 tracing::error!(%id, event, %reason, "moved to dead letters");
                 self.queue.dead_letter(&job, &reason).await?;
+                entry(Stage::Failed).detail(reason)
             }
             Outcome::Retry(reason) => {
                 let wait = add_jitter(backoff_delay(
@@ -174,10 +179,22 @@ impl Worker {
                     self.config.base_delay,
                     self.config.max_delay,
                 ));
-                tracing::warn!(%id, event, attempt = job.attempt, %reason, wait_ms = wait.as_millis() as u64, "will retry");
-                let due = Utc::now().timestamp_millis() + wait.as_millis() as i64;
+                let wait_ms = wait.as_millis() as u64;
+                tracing::warn!(%id, event, attempt = job.attempt, %reason, wait_ms, "will retry");
+                let due = Utc::now().timestamp_millis() + wait_ms as i64;
                 self.queue.schedule_retry(&job, due).await?;
+                entry(Stage::Retrying).detail(reason).retry_in_ms(wait_ms)
             }
+        };
+
+        // The history is only for showing progress, so a failure to write it
+        // must never stop a delivery.
+        if let Err(e) = self
+            .queue
+            .log_delivery(job.payload.case_id, &log_entry)
+            .await
+        {
+            tracing::warn!(%id, error = %e, "could not record delivery history");
         }
         Ok(true)
     }

@@ -4,7 +4,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
-use unseen_api::{AppState, app};
+use unseen_api::{AppState, DemoLinks, WebSettings, app, expire_cases_before};
 use unseen_common::queue::Queue;
 
 #[tokio::main]
@@ -43,13 +43,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let queue = Queue::connect(&redis_url, &prefix).await?;
     queue.ping().await?;
 
+    let state = AppState {
+        pool,
+        queue,
+        demo: DemoLinks::from_env(),
+        web: WebSettings::from_env(),
+    };
+    if state.web.allowed_origins.is_empty() {
+        tracing::info!("ALLOWED_ORIGINS is empty: browsers on other sites can't call this API");
+    }
+
+    // A public demo deletes old cases (and unblocks them) after CASE_TTL_HOURS.
+    if let Some(hours) = std::env::var("CASE_TTL_HOURS")
+        .ok()
+        .and_then(|h| h.parse::<i64>().ok())
+    {
+        tracing::info!(hours, "cases expire automatically");
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours);
+                match expire_cases_before(&state, cutoff).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(n, "expired old cases"),
+                    Err(e) => tracing::warn!(error = %e, "could not expire old cases"),
+                }
+            }
+        });
+    }
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("Unseen API listening on http://localhost:{port}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     // `with_connect_info` gives the rate limiter each caller's IP address.
     axum::serve(
         listener,
-        app(AppState { pool, queue }).into_make_service_with_connect_info::<SocketAddr>(),
+        app(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())

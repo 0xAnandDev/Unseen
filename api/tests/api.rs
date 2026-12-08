@@ -16,14 +16,30 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
-use unseen_api::{AppState, app};
+use unseen_api::{AppState, DemoLinks, WebSettings, app, expire_cases_before};
 use unseen_common::{
+    delivery_log::Stage,
     job::Event,
     queue::{Queue, QueueSizes},
 };
 use uuid::Uuid;
 
+const TEST_TOKEN: &str = "test-internal-token";
+
 async fn setup() -> (Router, Queue) {
+    setup_with(DemoLinks {
+        internal_token: Some(TEST_TOKEN.into()),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn setup_with(demo: DemoLinks) -> (Router, Queue) {
+    let (state, queue) = state_with(demo, WebSettings::default()).await;
+    (app(state), queue)
+}
+
+async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
     dotenvy::dotenv().ok();
     let db = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
     let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
@@ -37,10 +53,12 @@ async fn setup() -> (Router, Queue) {
         .await
         .expect("Redis must be running");
     (
-        app(AppState {
+        AppState {
             pool,
             queue: queue.clone(),
-        }),
+            demo,
+            web,
+        },
         queue,
     )
 }
@@ -205,5 +223,251 @@ async fn search_still_finds_near_duplicates() {
         .iter()
         .find(|m| m["case_id"] == created["case_id"]);
     assert_eq!(hit.expect("found")["distance"], 1);
+    queue.clear().await.unwrap();
+}
+
+fn get(path: &str) -> Request<Body> {
+    Request::get(path).body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn delivery_history_starts_with_queued() {
+    let (app, queue) = setup().await;
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": random_hash() }))).await;
+    let case_id = created["case_id"].as_str().unwrap();
+
+    let (status, body) = call(&app, get(&format!("/api/hashes/{case_id}/deliveries"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["case_id"], case_id);
+    let list = body["deliveries"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["event"], "hash.added");
+    assert_eq!(
+        list[0]["stage"],
+        serde_json::to_value(Stage::Queued).unwrap()
+    );
+
+    // An unknown case simply has no history.
+    let (status, body) = call(
+        &app,
+        get(&format!("/api/hashes/{}/deliveries", Uuid::new_v4())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deliveries"], json!([]));
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn active_hashes_need_the_internal_token() {
+    let (app, queue) = setup().await;
+    let hash = random_hash();
+    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": hash }))).await;
+    let case_id = created["case_id"].as_str().unwrap();
+
+    let with_token = |token: &str| {
+        Request::get("/internal/active-hashes")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _) = call(&app, get("/internal/active-hashes")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no token");
+    let (status, _) = call(&app, with_token("wrong")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "wrong token");
+
+    let (status, body) = call(&app, with_token(TEST_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+    let mine = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case_id"] == case_id);
+    assert_eq!(mine.expect("listed")["hash"], hash);
+
+    // Withdrawn cases are no longer listed.
+    call(
+        &app,
+        withdraw(case_id, created["secret_key"].as_str().unwrap()),
+    )
+    .await;
+    let (_, body) = call(&app, with_token(TEST_TOKEN)).await;
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["case_id"] == case_id)
+    );
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn active_hashes_are_off_without_a_configured_token() {
+    let (app, _) = setup_with(DemoLinks::default()).await;
+    let req = Request::get("/internal/active-hashes")
+        .header("authorization", "Bearer ")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(&app, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn upload_check_is_passed_to_the_platform() {
+    // Without a platform configured, the demo endpoint says so.
+    let (app, _) = setup().await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/demo/upload-check",
+            json!({ "hashes": [random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body["error"].as_str().unwrap().contains("PLATFORM_URL"));
+
+    // With a real mock platform running on a free port.
+    let platform = mock_platform::app(mock_platform::Config {
+        secret: b"unused".to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, platform).await.unwrap() });
+
+    let (app, _) = setup_with(DemoLinks {
+        platform_url: Some(format!("http://{addr}")),
+        ..DemoLinks::from_env()
+    })
+    .await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/demo/upload-check",
+            json!({ "hashes": [random_hash(), random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "one answer per hash, in order");
+    assert!(
+        results.iter().all(|r| r["blocked"] == false),
+        "nothing is blocked on a fresh platform"
+    );
+
+    // Bad input is refused before anything is sent.
+    for bad in [
+        json!({ "hashes": ["nope"] }),
+        json!({ "hashes": [] }),
+        json!({ "hashes": vec![random_hash(); 11] }),
+    ] {
+        let (status, _) = call(&app, post("/api/demo/upload-check", bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn cors_only_allows_the_listed_website() {
+    let web = WebSettings {
+        allowed_origins: vec!["https://unseen.example".parse().unwrap()],
+        behind_proxy: false,
+    };
+    let (state, _) = state_with(DemoLinks::default(), web).await;
+    let app = app(state);
+    let preflight = |origin: &str| {
+        Request::options("/api/hashes")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let allowed = app
+        .clone()
+        .oneshot(preflight("https://unseen.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "https://unseen.example"
+    );
+    let other = app
+        .oneshot(preflight("https://evil.example"))
+        .await
+        .unwrap();
+    assert!(other.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn behind_a_proxy_each_visitor_gets_their_own_rate_limit() {
+    let web = WebSettings {
+        allowed_origins: vec![],
+        behind_proxy: true,
+    };
+    let (state, _) = state_with(DemoLinks::default(), web).await;
+    let app = app(state);
+    let search = |ip: &str| {
+        let mut req = post("/api/hashes/search", json!({ "hash": random_hash() }));
+        req.headers_mut()
+            .insert("x-forwarded-for", ip.parse().unwrap());
+        req
+    };
+    // Visitor A uses up their burst of 10...
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        last = call(&app, search("203.0.113.1")).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // ...but visitor B, behind the same proxy, is not affected.
+    assert_eq!(call(&app, search("203.0.113.2")).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn old_cases_expire_and_are_unblocked() {
+    let (state, queue) = state_with(DemoLinks::default(), WebSettings::default()).await;
+    let pool = state.pool.clone();
+    let router = app(state.clone());
+    let hash = random_hash();
+    let (_, created) = call(&router, post("/api/hashes", json!({ "hash": hash }))).await;
+    let case_id: Uuid = created["case_id"].as_str().unwrap().parse().unwrap();
+    queue.pop().await.unwrap(); // the "added" job
+
+    // Pretend this case was made in the year 2000, and expire everything before 2001,
+    // so the test never touches anyone's real data.
+    sqlx::query("UPDATE hashes SET created_at = '2000-01-01T00:00:00Z' WHERE case_id = $1")
+        .bind(case_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cutoff = "2001-01-01T00:00:00Z".parse().unwrap();
+    assert_eq!(expire_cases_before(&state, cutoff).await.unwrap(), 1);
+
+    let job = queue
+        .pop()
+        .await
+        .unwrap()
+        .expect("an unblock job was queued");
+    assert_eq!(job.payload.event, Event::HashRemoved);
+    assert_eq!(job.payload.case_id, case_id);
+    assert_eq!(job.payload.hash, hash);
+    assert_eq!(
+        expire_cases_before(&state, cutoff).await.unwrap(),
+        0,
+        "already gone"
+    );
     queue.clear().await.unwrap();
 }

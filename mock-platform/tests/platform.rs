@@ -238,3 +238,55 @@ async fn simulated_outage_returns_500_and_changes_nothing() {
 async fn health_answers() {
     assert_eq!(get(&platform(0.0), "/health").await["status"], "ok");
 }
+
+#[tokio::test]
+async fn restored_cases_are_blocked_but_withdrawn_ones_stay_unblocked() {
+    let (app, handle) = mock_platform::app_with_handle(Config {
+        secret: SECRET.to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let entry = |case_id, hash: &str| mock_platform::BlockedEntry {
+        case_id,
+        hash: hash.to_string(),
+        added_at: Utc::now(),
+    };
+
+    // A case withdrawn while the platform was starting up.
+    let withdrawn = Job::new(Event::HashRemoved, Uuid::new_v4(), "cd".repeat(32));
+    let res = app
+        .clone()
+        .oneshot(signed(&withdrawn, SECRET, Utc::now().timestamp()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let kept = Uuid::new_v4();
+    let added = handle.restore([
+        entry(kept, &"ab".repeat(32)),
+        entry(withdrawn.payload.case_id, &"cd".repeat(32)),
+    ]);
+    assert_eq!(added, 1, "the withdrawn case is skipped");
+    assert_eq!(
+        handle.restore([entry(kept, &"ab".repeat(32))]),
+        0,
+        "already blocked"
+    );
+
+    let check = |hash: String| {
+        Request::post("/uploads/check")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "hash": hash }).to_string()))
+            .unwrap()
+    };
+    let res = app.clone().oneshot(check("ab".repeat(32))).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["blocked"], true);
+    assert_eq!(body["case_id"], kept.to_string());
+
+    let res = app.oneshot(check("cd".repeat(32))).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["blocked"], false);
+}

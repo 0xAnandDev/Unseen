@@ -11,49 +11,197 @@ use std::time::Duration;
 
 use axum::{
     Router,
+    http::{HeaderName, HeaderValue, Method, header},
     routing::{delete, get, post},
 };
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
-use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_governor::{
+    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
+};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
+use unseen_common::delivery_log::{DeliveryLogEntry, Stage};
+use unseen_common::job::{Event, Job};
 use unseen_common::queue::Queue;
+use uuid::Uuid;
 
-/// Everything a request handler needs: the database and the job queue.
+use crate::error::ApiError;
+
+/// Everything a request handler needs: the database, the job queue, and the demo links.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub queue: Queue,
+    pub demo: DemoLinks,
+    pub web: WebSettings,
+}
+
+/// How the API faces the internet.
+#[derive(Clone, Default)]
+pub struct WebSettings {
+    /// Websites allowed to call the API from a browser (CORS), e.g. `https://unseen.pages.dev`.
+    /// Empty means none: fine locally, where the website's dev server or nginx forwards
+    /// requests so the browser never makes a cross-site call.
+    pub allowed_origins: Vec<HeaderValue>,
+    /// True when a hosting proxy sits in front of the API. Then the visitor's IP for rate
+    /// limiting is read from `X-Forwarded-For`; otherwise everyone would share the proxy's IP.
+    /// Leave false when the API is reached directly, or visitors could fake that header.
+    pub behind_proxy: bool,
+}
+
+impl WebSettings {
+    /// Read `ALLOWED_ORIGINS` (comma-separated) and `TRUST_PROXY` (`true`/`1`).
+    pub fn from_env() -> Self {
+        let allowed_origins = std::env::var("ALLOWED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|o| o.trim().trim_end_matches('/'))
+            .filter(|o| !o.is_empty())
+            .filter_map(|o| match HeaderValue::from_str(o) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    tracing::warn!(origin = o, "ignoring invalid entry in ALLOWED_ORIGINS");
+                    None
+                }
+            })
+            .collect();
+        let behind_proxy = matches!(
+            std::env::var("TRUST_PROXY").as_deref(),
+            Ok("true") | Ok("1")
+        );
+        WebSettings {
+            allowed_origins,
+            behind_proxy,
+        }
+    }
+}
+
+/// Optional links used by the website's demo panel and by the mock platform.
+#[derive(Clone, Default)]
+pub struct DemoLinks {
+    /// Base address of the mock platform, e.g. `http://localhost:9000`.
+    /// When set, `POST /api/demo/upload-check` asks it whether an upload would be blocked,
+    /// so the platform itself never needs to be reachable from the internet.
+    pub platform_url: Option<String>,
+    /// When set, the mock platform can fetch every active case from
+    /// `GET /internal/active-hashes` with `authorization: Bearer <token>`,
+    /// to rebuild its blocklist after a restart.
+    pub internal_token: Option<String>,
+    pub http: reqwest::Client,
+}
+
+impl DemoLinks {
+    /// Read `PLATFORM_URL` and `INTERNAL_TOKEN` from the environment. Empty counts as unset.
+    pub fn from_env() -> Self {
+        let get = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        DemoLinks {
+            platform_url: get("PLATFORM_URL").map(|u| u.trim_end_matches('/').to_string()),
+            internal_token: get("INTERNAL_TOKEN"),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("HTTP client settings are valid"),
+        }
+    }
 }
 
 /// Build the whole app (routes, rate limiting, logging, CORS).
 pub fn app(state: AppState) -> Router {
-    // Rate limiting per IP address: a burst of up to 10 requests,
-    // then one more allowed every 500 ms. Extra requests get HTTP 429.
-    let governor_conf = GovernorConfigBuilder::default()
-        .per_millisecond(500)
-        .burst_size(10)
-        .finish()
-        .expect("valid rate limit config");
-
-    // Clean old entries out of the rate limiter's memory once a minute.
-    let limiter = governor_conf.limiter().clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            limiter.retain_recent();
-        }
-    });
-
     let api = Router::new()
         .route("/hashes", post(routes::submit_hash))
         .route("/hashes/search", post(routes::search_hash))
         .route("/hashes/{case_id}", delete(routes::withdraw_hash))
-        .layer(GovernorLayer::new(governor_conf));
+        .route("/hashes/{case_id}/deliveries", get(routes::deliveries))
+        .route("/demo/upload-check", post(routes::demo_upload_check));
+
+    // Rate limiting per IP address: a burst of up to 10 requests,
+    // then one more allowed every 500 ms. Extra requests get HTTP 429.
+    // The two branches differ only in where the visitor's IP comes from.
+    let api = if state.web.behind_proxy {
+        let conf = GovernorConfigBuilder::default()
+            .key_extractor(SmartIpKeyExtractor)
+            .per_millisecond(500)
+            .burst_size(10)
+            .finish()
+            .expect("valid rate limit config");
+        let limiter = conf.limiter().clone();
+        spawn_every_minute(move || limiter.retain_recent());
+        api.layer(GovernorLayer::new(conf))
+    } else {
+        let conf = GovernorConfigBuilder::default()
+            .per_millisecond(500)
+            .burst_size(10)
+            .finish()
+            .expect("valid rate limit config");
+        let limiter = conf.limiter().clone();
+        spawn_every_minute(move || limiter.retain_recent());
+        api.layer(GovernorLayer::new(conf))
+    };
+
+    // Only the listed websites may call the API from a browser.
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(state.web.allowed_origins.clone()))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-secret-key"),
+        ])
+        .max_age(Duration::from_secs(3600));
 
     Router::new()
         .route("/health", get(routes::health))
+        .route("/internal/active-hashes", get(routes::active_hashes))
         .nest("/api", api)
         .layer(TraceLayer::new_for_http()) // logs every request
-        .layer(CorsLayer::permissive()) // lets the React dev server call us (tighten before going live)
+        .layer(cors)
         .with_state(state)
+}
+
+/// Clean old entries out of the rate limiter's memory once a minute.
+fn spawn_every_minute(task: impl Fn() + Send + 'static) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            task();
+        }
+    });
+}
+
+/// Delete cases created before `cutoff`, queueing a `hash.removed` webhook for each
+/// so the platform unblocks them too. Keeps a public demo from filling up.
+/// Returns how many were removed (at most 500 per call).
+pub async fn expire_cases_before(
+    state: &AppState,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, ApiError> {
+    let mut tx = state.pool.begin().await?;
+    let expired: Vec<(Uuid, String)> = sqlx::query_as(
+        r#"
+        DELETE FROM hashes WHERE case_id IN (
+            SELECT case_id FROM hashes WHERE created_at < $1 ORDER BY created_at LIMIT 500
+        )
+        RETURNING case_id, hash_hex
+        "#,
+    )
+    .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (case_id, hash) in &expired {
+        let _ = state
+            .queue
+            .log_delivery(
+                *case_id,
+                &DeliveryLogEntry::new(Event::HashRemoved, Stage::Queued, 0),
+            )
+            .await;
+        state
+            .queue
+            .push(&Job::new(Event::HashRemoved, *case_id, hash))
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(expired.len())
 }

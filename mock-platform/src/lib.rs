@@ -4,7 +4,8 @@
 //! and checks "uploads" (their fingerprints) against that blocklist.
 //! It also fails on purpose now and then, so we can watch the worker retry.
 //!
-//! Everything is kept in memory: restart it and the blocklist is empty again.
+//! Everything is kept in memory. So that a restart doesn't empty the blocklist,
+//! `main.rs` can refill it from the API's list of active cases (see [`fetch_active_cases`]).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -75,18 +76,81 @@ pub struct AppState {
 
 type Shared = Arc<AppState>;
 
+/// A handle on a running platform's memory, used to refill the blocklist after a restart.
+#[derive(Clone)]
+pub struct Handle(Shared);
+
+impl Handle {
+    /// Block these cases, as if their `hash.added` webhooks had arrived.
+    /// Cases already blocked, or withdrawn since, are skipped. Returns how many were added.
+    pub fn restore(&self, entries: impl IntoIterator<Item = BlockedEntry>) -> usize {
+        let mut store = self.0.store.lock().unwrap();
+        let mut added = 0;
+        for entry in entries {
+            if store.withdrawn.contains(&entry.case_id)
+                || store.blocklist.contains_key(&entry.case_id)
+            {
+                continue;
+            }
+            store.blocklist.insert(entry.case_id, entry);
+            added += 1;
+        }
+        added
+    }
+}
+
+/// The app, for tests and simple use.
 pub fn app(config: Config) -> Router {
+    app_with_handle(config).0
+}
+
+/// The app plus a [`Handle`] on its memory.
+pub fn app_with_handle(config: Config) -> (Router, Handle) {
     let state = Arc::new(AppState {
         config,
         store: Mutex::new(Store::default()),
     });
-    Router::new()
+    let router = Router::new()
         .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
         .route("/webhooks/unseen", post(receive_webhook))
         .route("/uploads/check", post(check_upload))
         .route("/blocklist", get(blocklist))
         .route("/stats", get(stats))
-        .with_state(state)
+        .with_state(state.clone());
+    (router, Handle(state))
+}
+
+/// One row of the API's `GET /internal/active-hashes`.
+#[derive(Deserialize)]
+struct ActiveCase {
+    case_id: Uuid,
+    hash: String,
+    created_at: DateTime<Utc>,
+}
+
+/// Ask the API for every case that is still protected.
+pub async fn fetch_active_cases(
+    client: &reqwest::Client,
+    api_url: &str,
+    token: &str,
+) -> Result<Vec<BlockedEntry>, reqwest::Error> {
+    let url = format!("{}/internal/active-hashes", api_url.trim_end_matches('/'));
+    let cases: Vec<ActiveCase> = client
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(cases
+        .into_iter()
+        .map(|c| BlockedEntry {
+            case_id: c.case_id,
+            hash: c.hash,
+            added_at: c.created_at,
+        })
+        .collect())
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
