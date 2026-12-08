@@ -73,6 +73,9 @@ The four Rust folders are one Cargo **workspace**, so `cargo build` / `cargo tes
 | `POST` | `/api/hashes` | Saves a hash `{ "hash": "<64 hex chars>" }`, returns `case_id` and a one-time `secret_key`, queues `hash.added` |
 | `POST` | `/api/hashes/search` | Finds near-duplicates `{ "hash": "...", "max_distance": 31 }` |
 | `DELETE` | `/api/hashes/{case_id}` | Withdraws a case, needs header `x-secret-key`, queues `hash.removed` |
+| `GET` | `/api/hashes/{case_id}/deliveries` | The case's webhook history: queued, each failed try with its retry wait, delivered (kept 24 h) |
+| `POST` | `/api/demo/upload-check` | `{ "hashes": [...] }` (up to 10): asks the mock platform whether each upload would be blocked. Needs `PLATFORM_URL` |
+| `GET` | `/internal/active-hashes` | Every active case, for the mock platform to rebuild its blocklist. Needs `authorization: Bearer <INTERNAL_TOKEN>`, otherwise 404 |
 
 Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the secret key is stored. `/api/*` is rate limited per IP (burst of 10, then 2 per second) and returns `429` when exceeded.
 
@@ -86,7 +89,7 @@ Hashes are compared by **Hamming distance** (how many of the 256 bits differ). U
 | `GET` | `/stats` | Counters: received, accepted, duplicates, rejected_signature, simulated_failures |
 | `GET` | `/health` | Liveness |
 
-It keeps everything in memory, so restarting it empties the blocklist.
+It keeps everything in memory. When `UNSEEN_API_URL` and `INTERNAL_TOKEN` are set, it reloads the active cases from the API on start, so a restart doesn't empty the blocklist.
 
 ## Run locally
 
@@ -154,7 +157,7 @@ Tests that need Redis use their own random key prefix, so they never touch the q
 
 - A job is removed from Redis when the worker starts sending it. If the worker process is killed mid-request, that one job is lost. A production version would use a "processing" list (`BLMOVE`) or Redis Streams with acknowledgements.
 - If Redis accepts the job but the database commit then fails, the platform receives a webhook for a case that doesn't exist. The transactional outbox pattern would close that gap.
-- The mock platform keeps its blocklist in memory.
+- The mock platform keeps its blocklist in memory and reloads it from the API on start; webhook history (`seen` idempotency keys) is not reloaded.
 
 ## Status
 
