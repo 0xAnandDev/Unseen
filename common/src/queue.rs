@@ -4,13 +4,16 @@
 //! - `unseen:jobs`  a list. The API pushes new jobs on the left, the worker takes them from the right (first in, first out).
 //! - `unseen:retry` a sorted set. Jobs that failed wait here, scored by the time (in ms) they may be tried again.
 //! - `unseen:dead`  a list of jobs that gave up, kept so a person can look at them.
+//! - `unseen:log:<case_id>` a short history of each case's deliveries (see `delivery_log`).
 
 use std::sync::Arc;
 
 use chrono::Utc;
 use redis::{AsyncCommands, aio::ConnectionManager};
 use serde_json::json;
+use uuid::Uuid;
 
+use crate::delivery_log::{DeliveryLogEntry, LOG_MAX_ENTRIES, LOG_TTL_SECS};
 use crate::job::Job;
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +26,7 @@ pub enum QueueError {
 
 #[derive(Debug, Clone)]
 pub struct QueueKeys {
+    pub prefix: String,
     pub pending: String,
     pub retry: String,
     pub dead: String,
@@ -31,10 +35,16 @@ pub struct QueueKeys {
 impl QueueKeys {
     pub fn new(prefix: &str) -> Self {
         QueueKeys {
+            prefix: prefix.to_string(),
             pending: format!("{prefix}:jobs"),
             retry: format!("{prefix}:retry"),
             dead: format!("{prefix}:dead"),
         }
+    }
+
+    /// Where one case's delivery history is kept.
+    pub fn log(&self, case_id: Uuid) -> String {
+        format!("{}:log:{case_id}", self.prefix)
     }
 }
 
@@ -149,6 +159,34 @@ impl Queue {
             .collect())
     }
 
+    /// Add a line to a case's delivery history (kept 24 hours, last 50 lines).
+    pub async fn log_delivery(
+        &self,
+        case_id: Uuid,
+        entry: &DeliveryLogEntry,
+    ) -> Result<(), QueueError> {
+        let mut c = self.conn.clone();
+        let key = self.keys.log(case_id);
+        let _: () = redis::pipe()
+            .atomic()
+            .rpush(&key, serde_json::to_string(entry)?)
+            .ltrim(&key, -LOG_MAX_ENTRIES, -1)
+            .expire(&key, LOG_TTL_SECS)
+            .query_async(&mut c)
+            .await?;
+        Ok(())
+    }
+
+    /// A case's delivery history, oldest first. Empty if unknown or expired.
+    pub async fn delivery_log(&self, case_id: Uuid) -> Result<Vec<DeliveryLogEntry>, QueueError> {
+        let mut c = self.conn.clone();
+        let items: Vec<String> = c.lrange(self.keys.log(case_id), 0, -1).await?;
+        Ok(items
+            .iter()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect())
+    }
+
     /// Delete all three keys. Used by tests.
     pub async fn clear(&self) -> Result<(), QueueError> {
         let mut c = self.conn.clone();
@@ -171,6 +209,10 @@ mod tests {
         assert_eq!(k.pending, "demo:jobs");
         assert_eq!(k.retry, "demo:retry");
         assert_eq!(k.dead, "demo:dead");
+        assert_eq!(
+            k.log(Uuid::nil()),
+            "demo:log:00000000-0000-0000-0000-000000000000"
+        );
     }
 
     fn redis_url() -> String {
@@ -220,6 +262,45 @@ mod tests {
             }
         );
         q.clear().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
+    async fn delivery_log_keeps_entries_in_order() {
+        use crate::delivery_log::{DeliveryLogEntry, Stage};
+        let q = fresh_queue().await;
+        let case = Uuid::new_v4();
+        assert!(q.delivery_log(case).await.unwrap().is_empty());
+        q.log_delivery(
+            case,
+            &DeliveryLogEntry::new(Event::HashAdded, Stage::Queued, 0),
+        )
+        .await
+        .unwrap();
+        q.log_delivery(
+            case,
+            &DeliveryLogEntry::new(Event::HashAdded, Stage::Retrying, 1).retry_in_ms(1000),
+        )
+        .await
+        .unwrap();
+        q.log_delivery(
+            case,
+            &DeliveryLogEntry::new(Event::HashAdded, Stage::Delivered, 2),
+        )
+        .await
+        .unwrap();
+        let stages: Vec<Stage> = q
+            .delivery_log(case)
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.stage)
+            .collect();
+        assert_eq!(
+            stages,
+            vec![Stage::Queued, Stage::Retrying, Stage::Delivered]
+        );
+        let _: () = q.conn.clone().del(q.keys.log(case)).await.unwrap();
     }
 
     #[tokio::test]
