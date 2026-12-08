@@ -66,7 +66,7 @@ The receiver recomputes the HMAC with the shared `WEBHOOK_SECRET` and compares i
 | Database | PostgreSQL (hash storage + Hamming-distance search) |
 | Queue / worker | Redis list + sorted set for delayed retries, Rust worker with exponential backoff |
 | Mock platform | Rust/Axum service receiving HMAC-signed webhooks |
-| Infra | Docker Compose, GitHub Actions CI/CD |
+| Infra | Docker Compose, one multi-stage Dockerfile, GitHub Actions CI |
 
 ## Project layout
 
@@ -151,20 +151,34 @@ Invoke-RestMethod -Method Delete "http://localhost:8080/api/hashes/$($case.case_
 
 Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `will retry ... wait_ms=1069` and succeed a few seconds later. Inspect failed jobs with `docker exec unseen-redis redis-cli LRANGE unseen:dead 0 -1`.
 
+## Settings
+
+All programs read environment variables (or a `.env` file). See [.env.example](.env.example) for every one; these matter when going live:
+
+| Variable | Used by | What it does |
+|---|---|---|
+| `DATABASE_URL`, `REDIS_URL` | API, worker | Where PostgreSQL and Redis are |
+| `WEBHOOK_SECRET` | worker, mock platform | Shared HMAC key for signing webhooks |
+| `ALLOWED_ORIGINS` | API | Websites allowed to call the API from a browser (CORS). Empty = none |
+| `TRUST_PROXY` | API | `true` behind a hosting proxy, so rate limits use the visitor's real IP |
+| `CASE_TTL_HOURS` | API | Deletes and unblocks cases after this many hours (24 on the public demo) |
+| `PLATFORM_URL` | API | Mock platform address, for the website's upload check |
+| `UNSEEN_API_URL`, `INTERNAL_TOKEN` | mock platform (+ API for the token) | Lets the platform reload its blocklist from the API after a restart |
+
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (39 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (51 tests)
-cd web; npm test                 # the in-browser hashing, checked bit-for-bit against Meta's PDQ (13 tests)
+cargo test                       # unit tests + tests that need no database (41 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (61 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ) and the demo timeline (15 tests)
 ```
 
 | Where | What it covers |
 |---|---|
 | `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
-| `mock-platform` | Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
-| `api` (needs Postgres + Redis) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis |
+| `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
+| `api` (needs Postgres + Redis) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock |
 
 Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
 
