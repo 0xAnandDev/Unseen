@@ -16,7 +16,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
-use unseen_api::{AppState, DemoLinks, app};
+use unseen_api::{AppState, DemoLinks, WebSettings, app, expire_cases_before};
 use unseen_common::{
     delivery_log::Stage,
     job::Event,
@@ -35,6 +35,11 @@ async fn setup() -> (Router, Queue) {
 }
 
 async fn setup_with(demo: DemoLinks) -> (Router, Queue) {
+    let (state, queue) = state_with(demo, WebSettings::default()).await;
+    (app(state), queue)
+}
+
+async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
     dotenvy::dotenv().ok();
     let db = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
     let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
@@ -48,11 +53,12 @@ async fn setup_with(demo: DemoLinks) -> (Router, Queue) {
         .await
         .expect("Redis must be running");
     (
-        app(AppState {
+        AppState {
             pool,
             queue: queue.clone(),
             demo,
-        }),
+            web,
+        },
         queue,
     )
 }
@@ -366,4 +372,102 @@ async fn upload_check_is_passed_to_the_platform() {
         let (status, _) = call(&app, post("/api/demo/upload-check", bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn cors_only_allows_the_listed_website() {
+    let web = WebSettings {
+        allowed_origins: vec!["https://unseen.example".parse().unwrap()],
+        behind_proxy: false,
+    };
+    let (state, _) = state_with(DemoLinks::default(), web).await;
+    let app = app(state);
+    let preflight = |origin: &str| {
+        Request::options("/api/hashes")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let allowed = app
+        .clone()
+        .oneshot(preflight("https://unseen.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "https://unseen.example"
+    );
+    let other = app
+        .oneshot(preflight("https://evil.example"))
+        .await
+        .unwrap();
+    assert!(other.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn behind_a_proxy_each_visitor_gets_their_own_rate_limit() {
+    let web = WebSettings {
+        allowed_origins: vec![],
+        behind_proxy: true,
+    };
+    let (state, _) = state_with(DemoLinks::default(), web).await;
+    let app = app(state);
+    let search = |ip: &str| {
+        let mut req = post("/api/hashes/search", json!({ "hash": random_hash() }));
+        req.headers_mut()
+            .insert("x-forwarded-for", ip.parse().unwrap());
+        req
+    };
+    // Visitor A uses up their burst of 10...
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        last = call(&app, search("203.0.113.1")).await.0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    // ...but visitor B, behind the same proxy, is not affected.
+    assert_eq!(call(&app, search("203.0.113.2")).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn old_cases_expire_and_are_unblocked() {
+    let (state, queue) = state_with(DemoLinks::default(), WebSettings::default()).await;
+    let pool = state.pool.clone();
+    let router = app(state.clone());
+    let hash = random_hash();
+    let (_, created) = call(&router, post("/api/hashes", json!({ "hash": hash }))).await;
+    let case_id: Uuid = created["case_id"].as_str().unwrap().parse().unwrap();
+    queue.pop().await.unwrap(); // the "added" job
+
+    // Pretend this case was made in the year 2000, and expire everything before 2001,
+    // so the test never touches anyone's real data.
+    sqlx::query("UPDATE hashes SET created_at = '2000-01-01T00:00:00Z' WHERE case_id = $1")
+        .bind(case_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cutoff = "2001-01-01T00:00:00Z".parse().unwrap();
+    assert_eq!(expire_cases_before(&state, cutoff).await.unwrap(), 1);
+
+    let job = queue
+        .pop()
+        .await
+        .unwrap()
+        .expect("an unblock job was queued");
+    assert_eq!(job.payload.event, Event::HashRemoved);
+    assert_eq!(job.payload.case_id, case_id);
+    assert_eq!(job.payload.hash, hash);
+    assert_eq!(
+        expire_cases_before(&state, cutoff).await.unwrap(),
+        0,
+        "already gone"
+    );
+    queue.clear().await.unwrap();
 }
