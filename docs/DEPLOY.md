@@ -1,0 +1,161 @@
+# Deploying Unseen
+
+The live demo runs on two hosts:
+
+| Part | Where | Public? |
+|---|---|---|
+| Website (`web/`) | Cloudflare Pages | Yes, `https://<project>.pages.dev` |
+| API (`unseen-api`) | Railway | Yes, `https://<api>.up.railway.app` |
+| Worker (`unseen-worker`) | Railway | No |
+| Mock platform (`mock-platform`) | Railway | No, private network only |
+| PostgreSQL, Redis | Railway | No |
+
+All three Rust programs come from the one `Dockerfile` in the repo root. Each Railway service runs a different program from it by its **start command**.
+
+Expected cost: Railway's Free plan includes $5 of usage a month, and Hobby is $5 a month with $5 included. Check the Usage page after a day. Cloudflare Pages is free.
+
+> Railway's `railway.json` files ("Config as Code") are deprecated and new services can't use them, so the Railway setup below is done in the dashboard. Every setting is listed here so it can be repeated.
+
+All variables in one place: [PRODUCTION_VARIABLES.md](PRODUCTION_VARIABLES.md).
+
+Do the steps in order: the website needs the API's address, and the API needs the website's address.
+
+---
+
+## 0. Make two secrets (PowerShell)
+
+Run this twice, and keep the two results in a password manager. It works in Windows PowerShell and PowerShell 7, and uses Windows' secure random generator.
+
+```powershell
+$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString('x2') })
+```
+
+The first is `WEBHOOK_SECRET`, the second is `INTERNAL_TOKEN`. Each is 64 hex characters.
+
+---
+
+## 1. Railway: project, database and Redis
+
+1. Go to https://railway.com, sign in with GitHub.
+2. **New Project** > **Deploy from GitHub repo** > pick `0xAnandDev/Unseen` (allow Railway's GitHub app to see it if asked).
+   Railway creates one service from the repo and starts building the `Dockerfile`. Let it build; it fails or idles until the settings below are in. That's expected.
+3. In the project canvas: **+ Create** (or **New**) > **Database** > **PostgreSQL**. Leave its name as `Postgres`.
+4. Again: **+ Create** > **Database** > **Redis**. Leave its name as `Redis`.
+5. **Project Settings** (gear at the top) > **Shared Variables**: add
+   - `WEBHOOK_SECRET` = your first secret
+   - `INTERNAL_TOKEN` = your second secret
+
+The service names matter: the variables below refer to `Postgres`, `Redis`, `api` and `mock-platform` by name.
+
+## 2. Railway: the three program services
+
+Make three services from the same repo. For the first, use the one Railway created in step 1.2; for the other two, **+ Create** > **GitHub Repo** > `0xAnandDev/Unseen`.
+
+For each service: click it > **Settings**, then **Variables** > **Raw Editor**, paste, **Update Variables**.
+
+### `api`
+
+**Settings**
+- Service name: `api`
+- Source: branch `main`, root directory empty (repo root)
+- Build: Dockerfile (Railway picks up `/Dockerfile` by itself)
+- Deploy > **Custom Start Command**: `unseen-api`
+- Deploy > **Healthcheck Path**: `/health`
+- Networking > **Generate Domain**, port `8080`. Copy the address (`https://api-production-xxxx.up.railway.app`).
+
+**Variables**
+```
+DATABASE_URL=${{Postgres.DATABASE_URL}}
+REDIS_URL=${{Redis.REDIS_URL}}
+PORT=8080
+TRUST_PROXY=true
+CASE_TTL_HOURS=24
+ALLOWED_ORIGINS=https://unseen.pages.dev
+PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
+INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
+```
+`ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
+
+### `worker`
+
+**Settings**
+- Service name: `worker`
+- Custom Start Command: `unseen-worker`
+- No healthcheck and no domain (it has no web server)
+
+**Variables**
+```
+REDIS_URL=${{Redis.REDIS_URL}}
+WEBHOOK_SECRET=${{shared.WEBHOOK_SECRET}}
+PLATFORM_WEBHOOK_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000/webhooks/unseen
+```
+
+### `mock-platform`
+
+**Settings**
+- Service name: `mock-platform`
+- Custom Start Command: `mock-platform`
+- No domain: it stays on Railway's private network. The API and worker reach it at `mock-platform.railway.internal`.
+
+**Variables**
+```
+WEBHOOK_SECRET=${{shared.WEBHOOK_SECRET}}
+MOCK_PLATFORM_PORT=9000
+MOCK_FAILURE_RATE=0.2
+UNSEEN_API_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8080
+INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
+```
+
+### Check
+
+- `api` > **Deployments** > latest > **Deploy Logs** shows `Unseen API listening on http://localhost:8080`.
+- `worker` logs show `worker started, waiting for jobs`.
+- `mock-platform` logs show `blocklist restored from the API total=0 added=0`.
+- `https://<your-api>.up.railway.app/health` in a browser shows `{"database":"ok","redis":"ok","status":"ok"}`.
+
+## 3. Cloudflare Pages: the website
+
+1. https://dash.cloudflare.com > **Workers & Pages** > **Create application**.
+2. Choose the **Pages** option (the link at the bottom may read "Get started" or "Looking to deploy Pages?") > **Import an existing Git repository** > **GitHub** > `0xAnandDev/Unseen` > **Begin setup**.
+3. Set up builds and deployments:
+
+| Field | Value |
+|---|---|
+| Project name | `unseen` (gives `https://unseen.pages.dev`; if taken, pick another and use that address below) |
+| Production branch | `main` |
+| Framework preset | `Vite` (or None) |
+| Build command | `npm run build` |
+| Build output directory | `dist` |
+| Root directory (advanced) > Path | `web` |
+| Environment variable | `VITE_API_URL` = `https://<your-api>.up.railway.app` (no trailing slash) |
+
+Node 22 is picked from `web/.nvmrc`.
+
+4. **Save and Deploy**. When it finishes, copy the `https://<project>.pages.dev` address.
+
+`VITE_API_URL` is baked into the site when it's built. If the API address changes, update it in **Settings > Variables and Secrets** and redeploy the site.
+
+## 4. Connect the two
+
+Railway > `api` > **Variables**: set `ALLOWED_ORIGINS` to the exact Pages address, for example `https://unseen.pages.dev` (no trailing slash). Railway redeploys the API by itself.
+
+Open the website. The pills at the top should read **Online** and **API connected**.
+
+## 5. Verify end to end
+
+1. Pick a photo: the fingerprint appears, and **What leaves your device** shows only `{"hash": "..."}`.
+2. **See it work** > **Use a sample photo** > **Protect this photo**: the timeline shows the webhook queued, maybe a simulated failure and retry, then delivered. The original, resized, JPEG and black-and-white copies are **Blocked**; the 2% crop and the mirror are **Allowed**.
+3. **Withdraw the case**: the unblock webhook is delivered and every copy is **Allowed**.
+4. Restart `mock-platform` in Railway, then protect again and check uploads: blocks survive restarts.
+
+## When something is wrong
+
+| Symptom | Likely cause |
+|---|---|
+| Website says **API not reachable** | `VITE_API_URL` wrong (redeploy the site after fixing), or `ALLOWED_ORIGINS` doesn't exactly match the Pages address |
+| `/health` fails | `DATABASE_URL` or `REDIS_URL` not set on `api`, or Postgres/Redis still starting |
+| Timeline stuck on "queued" | `worker` not running, or its `REDIS_URL` differs from the API's |
+| Timeline shows `HTTP 401` failures | `WEBHOOK_SECRET` differs between `worker` and `mock-platform` |
+| Upload check says the platform is not answering | `PLATFORM_URL` wrong, or `mock-platform` not running |
+| `could not reach the platform` / private name doesn't resolve | Railway projects created before October 2025 use IPv6-only private networking; open an issue to switch the programs to listen on `::` |
+| Everyone gets `429 Too Many Requests` together | `TRUST_PROXY=true` missing on `api` |
