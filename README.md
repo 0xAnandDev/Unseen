@@ -151,6 +151,10 @@ Invoke-RestMethod -Method Delete "http://localhost:8080/api/hashes/$($case.case_
 
 Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `will retry ... wait_ms=1069` and succeed a few seconds later. Inspect failed jobs with `docker exec unseen-redis redis-cli LRANGE unseen:dead 0 -1`.
 
+## Deploying
+
+The live demo runs on Railway (API, worker, mock platform, PostgreSQL, Redis) and Cloudflare Pages (website). Step-by-step guide: [docs/DEPLOY.md](docs/DEPLOY.md). Production variables per service: [docs/PRODUCTION_VARIABLES.md](docs/PRODUCTION_VARIABLES.md).
+
 ## Settings
 
 All programs read environment variables (or a `.env` file). See [.env.example](.env.example) for every one; these matter when going live:
