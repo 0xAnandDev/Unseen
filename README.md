@@ -4,6 +4,15 @@
 
 > ⚠️ Portfolio demo of privacy-preserving image matching. It is not connected to any real platform and uses test images only.
 
+## Live demo
+
+- **Website:** https://unseen-1bm.pages.dev
+- **API health:** https://unseen-production-ce50eac7.up.railway.app/health
+
+The website runs on Cloudflare Pages. The API, worker, mock platform (private, not on the internet), PostgreSQL and Redis run on Railway. Please use test images only; cases are deleted after 24 hours.
+
+To try it, open the website, go to **See it work** and press **Use a sample photo**.
+
 ## What it does
 
 1. You pick an image in the browser.
