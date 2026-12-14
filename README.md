@@ -203,12 +203,12 @@ Tests that need Redis use their own random key prefix, so they never touch the q
 
 ## Status
 
-🚧 Work in progress.
+The demo is live, see [Live demo](#live-demo).
 
 - [x] Week 1: Axum API + PostgreSQL in Docker, store hashes, near-match search, rate limiting
 - [x] Week 2: Redis job queue, signed webhook worker with retries, mock platform, tests
 - [x] Week 3: React page with in-browser hashing
-- [ ] Week 4: Deploy, CI, docs
+- [x] Week 4: Deployed on Railway and Cloudflare Pages, CI, docs
 
 Demo only: not connected to real platforms, test images only.
 

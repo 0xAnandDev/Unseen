@@ -1,6 +1,6 @@
 # Production variables
 
-Every setting the live demo needs, per service. Paste each block into that service's **Variables > Raw Editor** in Railway, or into Cloudflare Pages. `${{...}}` is Railway's syntax for "copy this value from another service", so Railway fills those in. Never commit real secrets. Step-by-step guide: [DEPLOY.md](DEPLOY.md).
+Every setting the live demo needs, per service. Paste each block into that service's **Variables > Raw Editor** in Railway, or into Cloudflare Pages. `${{...}}` is Railway's syntax for "copy this value from another service", so Railway fills those in. If an address comes out empty or wrong, check the private hostnames (step 2 of the guide). Never commit real secrets. Step-by-step guide: [DEPLOY.md](DEPLOY.md).
 
 ## Railway > Project Settings > Shared Variables
 
