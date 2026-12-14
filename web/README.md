@@ -4,12 +4,15 @@ The page people use. You pick a photo, your browser turns it into a 256-bit
 fingerprint (a PDQ perceptual hash) **on your device**, and only that
 64-character fingerprint goes to the Rust API. The photo is never uploaded.
 
+Live at https://unseen-1bm.pages.dev
+
 Built with React + TypeScript on Vite. The hashing is plain TypeScript in
 `src/lib/pdq.ts`, with no hashing library to install.
 
 ## Run it (Windows PowerShell)
 
-You need Node.js (already installed) and the API from Week 1 running.
+You need Node.js 22 and the API running. For the **See it work** panel, the
+worker and mock platform must run too (see the [main README](../README.md#run-locally)).
 
 ```powershell
 # Terminal 1: database + API (from the repo root)
@@ -25,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # checks the hashing maths (13 tests)
+npm test         # checks the hashing maths and the demo timeline (15 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -52,8 +55,9 @@ with an error.
 |---|---|
 | `src/lib/pdq.ts` | The hash itself: greyscale, blur, shrink to 64 x 64, DCT, 256 bits. Pure maths, no network. |
 | `src/lib/hashImage.ts` | Reads the picked file into pixels with an invisible canvas, then calls `pdq.ts`. |
-| `src/lib/api.ts` | The three API calls. Only the hash is ever sent. |
+| `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints (and the case ID and key to withdraw). |
 | `src/App.tsx` | The page: pick, fingerprint, check/protect, withdraw, compare. |
+| `src/components/DemoPanel.tsx` | The **See it work** panel: protect a photo, watch the webhook, check edited copies. |
 | `src/lib/pdq.test.ts` | Tests, including one that the hash equals Meta's reference PDQ code exactly. |
 | `vite.config.ts` | Dev server on port 5173 that forwards `/api` and `/health` to the API. |
 
@@ -65,11 +69,11 @@ is CORS.
 
 - **While developing you don't need anything.** `vite.config.ts` forwards
   `/api/...` to `http://localhost:8080`, so the browser only ever talks to
-  5173. (The Week 1 API also has `CorsLayer::permissive()`, which allows
-  everyone. That works too.)
-- **When deployed** (Week 4), the site and API live at different addresses.
-  Build with `VITE_API_URL` set to the API's address, and change the API's
-  CORS from "allow everyone" to "allow only the website's address".
+  5173.
+- **When deployed**, the site (Cloudflare Pages) and API (Railway) live at
+  different addresses. The site is built with `VITE_API_URL` set to the API's
+  address, and the API's `ALLOWED_ORIGINS` lists the website's address. Any
+  other website is refused. Full steps: [docs/DEPLOY.md](../docs/DEPLOY.md).
 
 ```powershell
 $env:VITE_API_URL = "https://your-api.example.com"; npm run build
