@@ -53,6 +53,16 @@ Make three services from the same repo. For the first, use the one Railway creat
 
 For each service: click it > **Settings**, then **Variables** > **Raw Editor**, paste, **Update Variables**.
 
+> **Check the private hostnames.** Renaming a Railway service may not change its private hostname (`*.railway.internal`). If you rename the first service to `api`, its hostname can still be the old one.
+>
+> For `api` and `mock-platform`, open **Settings > Networking > Private Networking** and note the exact name. The variables below should resolve to those names. If one doesn't, type the exact hostname in place of the `${{...}}` part:
+>
+> | Variable | On service | Must point to |
+> |---|---|---|
+> | `UNSEEN_API_URL` | `mock-platform` | `http://<api's private hostname>:8080` |
+> | `PLATFORM_URL` | `api` | `http://<mock-platform's private hostname>:9000` |
+> | `PLATFORM_WEBHOOK_URL` | `worker` | `http://<mock-platform's private hostname>:9000/webhooks/unseen` |
+
 ### `api`
 
 **Settings**
@@ -109,7 +119,7 @@ INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 ### Check
 
 - `api` > **Deployments** > latest > **Deploy Logs** shows `Unseen API listening on http://localhost:8080`.
-- `worker` logs show `worker started, waiting for jobs`.
+- `worker` logs show `worker started, waiting for jobs`, with the full `url=http://<mock-platform's private hostname>:9000/webhooks/unseen`.
 - `mock-platform` logs show `blocklist restored from the API total=0 added=0`.
 - `https://<your-api>.up.railway.app/health` in a browser shows `{"database":"ok","redis":"ok","status":"ok"}`.
 
@@ -117,6 +127,7 @@ INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 
 1. https://dash.cloudflare.com > **Workers & Pages** > **Create application**.
 2. Choose the **Pages** option (the link at the bottom may read "Get started" or "Looking to deploy Pages?") > **Import an existing Git repository** > **GitHub** > `0xAnandDev/Unseen` > **Begin setup**.
+   Make sure it's a **Pages** project, not a Worker. A Worker gets a `workers.dev` address and showed a blank page when we tried it; a Pages project gets a `pages.dev` address.
 3. Set up builds and deployments:
 
 | Field | Value |
@@ -146,7 +157,13 @@ Open the website. The pills at the top should read **Online** and **API connecte
 1. Pick a photo: the fingerprint appears, and **What leaves your device** shows only `{"hash": "..."}`.
 2. **See it work** > **Use a sample photo** > **Protect this photo**: the timeline shows the webhook queued, maybe a simulated failure and retry, then delivered. The original, resized, JPEG and black-and-white copies are **Blocked**; the 2% crop and the mirror are **Allowed**.
 3. **Withdraw the case**: the unblock webhook is delivered and every copy is **Allowed**.
-4. Restart `mock-platform` in Railway, then protect again and check uploads: blocks survive restarts.
+4. Blocks survive a restart: pick a photo at the top of the page, press **Protect this photo** and leave the case active. Copy its 64-character fingerprint from **What leaves your device**. Restart `mock-platform` in Railway and wait for `blocklist restored from the API` in its log, with `total` and `added` at least 1. Then check that the fingerprint is still blocked (PowerShell):
+
+   ```powershell
+   (Invoke-RestMethod -Method Post https://<your-api>.up.railway.app/api/demo/upload-check -ContentType application/json -Body '{"hashes":["<fingerprint>"]}').results
+   ```
+
+   It should say `blocked : True`. Withdraw the case when you're done.
 
 ## When something is wrong
 
@@ -156,6 +173,10 @@ Open the website. The pills at the top should read **Online** and **API connecte
 | `/health` fails | `DATABASE_URL` or `REDIS_URL` not set on `api`, or Postgres/Redis still starting |
 | Timeline stuck on "queued" | `worker` not running, or its `REDIS_URL` differs from the API's |
 | Timeline shows `HTTP 401` failures | `WEBHOOK_SECRET` differs between `worker` and `mock-platform` |
+| Timeline shows `could not reach the platform: builder error` | `PLATFORM_WEBHOOK_URL` on `worker` isn't a valid address. Usually the `${{...RAILWAY_PRIVATE_DOMAIN}}` part came out empty because the service name in it doesn't match. See the hostname note in step 2 |
+| `mock-platform` log repeats `could not load active cases yet` with `error sending request` | `UNSEEN_API_URL` has the wrong hostname or port, often after renaming the `api` service. See the hostname note in step 2 |
+| `mock-platform` log repeats `could not load active cases yet` with `404` | `INTERNAL_TOKEN` is missing on `api`, or differs between `api` and `mock-platform` |
+| Website is blank on a `workers.dev` address | It was deployed as a Worker. Delete it and create a Pages project (step 3) |
 | Upload check says the platform is not answering | `PLATFORM_URL` wrong, or `mock-platform` not running |
 | `could not reach the platform` / private name doesn't resolve | Railway projects created before October 2025 use IPv6-only private networking; open an issue to switch the programs to listen on `::` |
 | Everyone gets `429 Too Many Requests` together | `TRUST_PROXY=true` missing on `api` |
