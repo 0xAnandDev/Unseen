@@ -4,6 +4,15 @@
 
 > ⚠️ Portfolio demo of privacy-preserving image matching. It is not connected to any real platform and uses test images only.
 
+## Live demo
+
+- **Website:** https://unseen-1bm.pages.dev
+- **API health:** https://unseen-production-ce50eac7.up.railway.app/health
+
+The website runs on Cloudflare Pages. The API, worker, mock platform (private, not on the internet), PostgreSQL and Redis run on Railway. Please use test images only; cases are deleted after 24 hours.
+
+To try it, open the website, go to **See it work** and press **Use a sample photo**.
+
 ## What it does
 
 1. You pick an image in the browser.
@@ -194,12 +203,12 @@ Tests that need Redis use their own random key prefix, so they never touch the q
 
 ## Status
 
-🚧 Work in progress.
+The demo is live, see [Live demo](#live-demo).
 
 - [x] Week 1: Axum API + PostgreSQL in Docker, store hashes, near-match search, rate limiting
 - [x] Week 2: Redis job queue, signed webhook worker with retries, mock platform, tests
 - [x] Week 3: React page with in-browser hashing
-- [ ] Week 4: Deploy, CI, docs
+- [x] Week 4: Deployed on Railway and Cloudflare Pages, CI, docs
 
 Demo only: not connected to real platforms, test images only.
 
