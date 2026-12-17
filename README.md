@@ -20,6 +20,13 @@ To try it, open the website, go to **See it work** and press **Use a sample phot
 3. Only the hash is sent to the API, which stores it and searches for near-duplicates using Hamming distance.
 4. When a case is registered or withdrawn, a simulated social platform is notified through signed webhooks (HMAC), with automatic retries on failure.
 
+### Two kinds of case
+
+- **Sandbox** (the website's demo, `/api/hashes`): goes to the demo platform at once and expires after `CASE_TTL_HOURS`. Only sandbox cases can be searched.
+- **Intake** (real reports, `/api/cases`): the person confirms a good-faith attestation and gets a case number plus a one-time recovery PIN. The case then moves through `submitted → pending_review → approved`, or ends as `rejected`, `withdrawn` or `expired`. **No platform hears about an intake case until a reviewer approves it**, so random or public images can't be pushed into blocklists. Review endpoints arrive in a later milestone; until then intake cases wait in `pending_review`.
+
+Every change to a case is written to an append-only `audit_logs` table in the same transaction. Each row carries a SHA-256 digest chained to the row before it, so an edited or deleted row is detectable, and the database refuses `UPDATE`, `DELETE` and `TRUNCATE` on it. Visitors' IPs are stored only as an HMAC (`AUDIT_IP_KEY`).
+
 ## How well matching works
 
 Two pictures count as the same when at most 31 of the 256 fingerprint bits differ. Measured with the website's built-in sample photo (the "See it work" panel shows these live):
@@ -99,9 +106,28 @@ The four Rust folders are one Cargo **workspace**, so `cargo build` / `cargo tes
 | `DELETE` | `/api/hashes/{case_id}` | Withdraws a case, needs header `x-secret-key`, queues `hash.removed` |
 | `GET` | `/api/hashes/{case_id}/deliveries` | The case's webhook history: queued, each failed try with its retry wait, delivered (kept 24 h) |
 | `POST` | `/api/demo/upload-check` | `{ "hashes": [...] }` (up to 10): asks the mock platform whether each upload would be blocked. Needs `PLATFORM_URL` |
-| `GET` | `/internal/active-hashes` | Every active case, for the mock platform to rebuild its blocklist. Needs `authorization: Bearer <INTERNAL_TOKEN>`, otherwise 404 |
+| `GET` | `/internal/active-hashes` | Every active sandbox case, for the mock platform to rebuild its blocklist. Needs `authorization: Bearer <INTERNAL_TOKEN>`, otherwise 404 |
+| `POST` | `/api/cases` | Opens an intake case `{ "attestation": {...}, "hashes": [...] }` (1 to 10), returns `case_number` and a one-time `recovery_pin`. Queues nothing |
+| `GET` | `/api/cases/{case_number}/status` | The case's status. Needs header `x-recovery-pin` |
+| `POST` | `/api/cases/{case_number}/submit` | `submitted → pending_review`. Needs `x-recovery-pin` |
+| `POST` | `/api/cases/{case_number}/withdraw` | Withdraws from any non-final state; platforms are told only if it was approved. Needs `x-recovery-pin` |
 
-Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the secret key is stored. `/api/*` is rate limited per IP (burst of 10, then 2 per second) and returns `429` when exceeded.
+The attestation (version `2026-12-v1`):
+
+```json
+{
+  "version": "2026-12-v1",
+  "is_depicted_or_authorized": true,
+  "is_over_18_when_taken": true,
+  "content_is_intimate": true,
+  "shared_without_consent": true,
+  "good_faith": true
+}
+```
+
+`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` may be `null` (not sure); `shared_without_consent: false` means threatened but not yet shared. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. A wrong PIN and an unknown case number get the same `404`.
+
+Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted. `/api/*` is rate limited per IP (burst of 10, then 2 per second) and returns `429` when exceeded.
 
 ## Mock platform (port 9000)
 
@@ -174,15 +200,16 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 | `WEBHOOK_SECRET` | worker, mock platform | Shared HMAC key for signing webhooks |
 | `ALLOWED_ORIGINS` | API | Websites allowed to call the API from a browser (CORS). Empty = none |
 | `TRUST_PROXY` | API | `true` behind a hosting proxy, so rate limits use the visitor's real IP |
-| `CASE_TTL_HOURS` | API | Deletes and unblocks cases after this many hours (24 on the public demo) |
+| `CASE_TTL_HOURS` | API | Expires and unblocks sandbox (demo) cases after this many hours (24 on the public demo) |
+| `AUDIT_IP_KEY` | API | Key for the audit log's HMAC of visitors' IPs. Empty = no IP information recorded |
 | `PLATFORM_URL` | API | Mock platform address, for the website's upload check |
 | `UNSEEN_API_URL`, `INTERNAL_TOKEN` | mock platform (+ API for the token) | Lets the platform reload its blocklist from the API after a restart |
 
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (41 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (61 tests)
+cargo test                       # unit tests + tests that need no database (56 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (90 tests)
 cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ) and the demo timeline (15 tests)
 ```
 
@@ -191,7 +218,9 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
-| `api` (needs Postgres + Redis) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock |
+| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row |
+| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; submit, withdraw and double-withdraw; wrong PIN looks like an unknown case; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC |
+| `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock |
 
 Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
 
@@ -209,6 +238,7 @@ The demo is live, see [Live demo](#live-demo).
 - [x] Week 2: Redis job queue, signed webhook worker with retries, mock platform, tests
 - [x] Week 3: React page with in-browser hashing
 - [x] Week 4: Deployed on Railway and Cloudflare Pages, CI, docs
+- [x] Phase 2, milestone 1: case lifecycle, sandbox/intake split, attestation, append-only audit log
 
 Demo only: not connected to real platforms, test images only.
 
