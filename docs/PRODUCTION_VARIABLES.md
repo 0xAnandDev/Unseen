@@ -11,6 +11,8 @@ WEBHOOK_SECRET=<64 random hex characters>
 INTERNAL_TOKEN=<a different 64 random hex characters>
 ```
 
+The `api` service also needs `AUDIT_IP_KEY`: a third 64-hex value, made the same way. It is only used by the API, so it can be set on that service directly.
+
 ## Railway service "api" (start command: unseen-api)
 
 ```
@@ -22,6 +24,7 @@ CASE_TTL_HOURS=24
 ALLOWED_ORIGINS=https://<your-project>.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
+AUDIT_IP_KEY=<a third 64 random hex characters>
 ```
 
 ## Railway service "worker" (start command: unseen-worker)

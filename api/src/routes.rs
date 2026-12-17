@@ -15,8 +15,10 @@ use unseen_common::hash::{DEFAULT_MAX_DISTANCE, MAX_DISTANCE, normalize_hash};
 use unseen_common::job::{Event, Job};
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::cases::{self, CaseStatus};
+use crate::client_ip::ClientIp;
 use crate::error::ApiError;
+use crate::{AppState, audit, queue_platform_event};
 
 /// How many matches a search returns at most.
 const SEARCH_LIMIT: i64 = 10;
@@ -47,10 +49,14 @@ pub struct Submitted {
     created_at: DateTime<Utc>,
 }
 
-/// Save a fingerprint and queue a `hash.added` webhook for the platform.
-/// Returns a case ID plus a secret key.
+/// Save a fingerprint as a sandbox (demo) case and queue a `hash.added` webhook for
+/// the demo platform. Returns a case ID plus a secret key.
+///
+/// Sandbox cases skip review on purpose: they only ever reach sandbox platforms and
+/// expire after `CASE_TTL_HOURS`. Real reports go through `POST /api/cases`.
 pub async fn submit_hash(
     State(state): State<AppState>,
+    ip: ClientIp,
     Json(body): Json<SubmitHash>,
 ) -> Result<(StatusCode, Json<Submitted>), ApiError> {
     let hash = normalize_hash(&body.hash).map_err(ApiError::BadRequest)?;
@@ -58,21 +64,36 @@ pub async fn submit_hash(
     let case_id = Uuid::new_v4();
     let secret_key = new_secret_key();
 
-    // A transaction: the row is only really saved at `commit()`. If queueing the
-    // job fails first, the transaction is dropped and the insert is undone, so we
+    // A transaction: the rows are only really saved at `commit()`. If queueing the
+    // job fails first, the transaction is dropped and the inserts are undone, so we
     // never keep a case the platform was never told about.
     let mut tx = state.pool.begin().await?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         r#"
-        INSERT INTO hashes (case_id, hash_hex, hash_bits, secret_hash)
-        VALUES ($1, $2, ('x' || $2)::bit(256), $3)
+        INSERT INTO cases (id, kind, status, secret_hash, expires_at)
+        VALUES ($1, 'sandbox', 'approved', $2, now() + make_interval(hours => $3))
         RETURNING created_at
         "#,
     )
     .bind(case_id)
-    .bind(&hash)
     .bind(sha256_hex(&secret_key))
+    .bind(state.cases.sandbox_ttl_hours.map(|h| h as i32))
     .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO hashes (case_id, hash_hex, hash_bits) VALUES ($1, $2, ('x' || $2)::bit(256))",
+    )
+    .bind(case_id)
+    .bind(&hash)
+    .execute(&mut *tx)
+    .await?;
+    audit::append(
+        &mut tx,
+        &ip.victim(&state),
+        "case.created",
+        Some(case_id),
+        json!({ "kind": "sandbox", "status": "approved", "hashes": 1 }),
+    )
     .await?;
 
     // Written before the job, so "queued" always comes first in the history.
@@ -83,7 +104,7 @@ pub async fn submit_hash(
         .await?;
     tx.commit().await?;
 
-    tracing::info!(%case_id, "new case submitted");
+    tracing::info!(%case_id, "new sandbox case submitted");
     Ok((
         StatusCode::CREATED,
         Json(Submitted {
@@ -116,7 +137,9 @@ pub struct SearchResult {
     matches: Vec<Match>,
 }
 
-/// "Have we seen this?" Finds stored hashes that are the same or almost the same.
+/// "Have we seen this?" Finds sandbox (demo) hashes that are the same or almost the same.
+/// Intake cases are never searched here: that would tell anyone who has a picture
+/// whether it was reported.
 pub async fn search_hash(
     State(state): State<AppState>,
     Json(body): Json<SearchQuery>,
@@ -134,9 +157,12 @@ pub async fn search_hash(
     let matches: Vec<Match> = sqlx::query_as(
         r#"
         SELECT case_id, distance FROM (
-            SELECT case_id,
-                   bit_count(hash_bits # ('x' || $1)::bit(256))::int4 AS distance
-            FROM hashes
+            SELECT h.case_id,
+                   bit_count(h.hash_bits # ('x' || $1)::bit(256))::int4 AS distance
+            FROM hashes h
+            JOIN cases c ON c.id = h.case_id
+            -- Only live demo cases. Real reports must never be findable by the public.
+            WHERE c.kind = 'sandbox' AND c.status = 'approved'
         ) scored
         WHERE distance <= $2
         ORDER BY distance ASC
@@ -158,11 +184,12 @@ pub async fn search_hash(
 
 // ---------- DELETE /api/hashes/{case_id} ----------
 
-/// Withdraw a case and queue a `hash.removed` webhook.
-/// Needs the secret key in the `x-secret-key` header.
+/// Withdraw a sandbox case and queue a `hash.removed` webhook.
+/// Needs the secret key in the `x-secret-key` header. The case is kept, marked `withdrawn`.
 pub async fn withdraw_hash(
     State(state): State<AppState>,
     Path(case_id): Path<Uuid>,
+    ip: ClientIp,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let key = headers
@@ -170,30 +197,37 @@ pub async fn withdraw_hash(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| ApiError::BadRequest("missing x-secret-key header".into()))?;
 
-    // Same idea as submit: the delete only sticks if the job was queued.
+    // Same idea as submit: the change only sticks if the job was queued.
     let mut tx = state.pool.begin().await?;
-    let deleted: Option<String> = sqlx::query_scalar(
-        "DELETE FROM hashes WHERE case_id = $1 AND secret_hash = $2 RETURNING hash_hex",
+    let found: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id FROM cases
+        WHERE id = $1 AND kind = 'sandbox' AND status = 'approved' AND secret_hash = $2
+        "#,
     )
     .bind(case_id)
     .bind(sha256_hex(key))
     .fetch_optional(&mut *tx)
     .await?;
-
-    let Some(hash) = deleted else {
-        // Same answer for "no such case" and "wrong key", so nobody can probe for valid IDs.
+    if found.is_none() {
+        // Same answer for "no such case", "already withdrawn" and "wrong key",
+        // so nobody can probe for valid IDs.
         return Err(ApiError::NotFound(
             "case not found or wrong secret key".into(),
         ));
-    };
-    note_queued(&state, case_id, Event::HashRemoved).await;
-    state
-        .queue
-        .push(&Job::new(Event::HashRemoved, case_id, hash))
-        .await?;
+    }
+    let moved = cases::transition(
+        &mut tx,
+        case_id,
+        Some(CaseStatus::Approved),
+        CaseStatus::Withdrawn,
+        &ip.victim(&state),
+    )
+    .await?;
+    queue_platform_event(&state, case_id, &moved).await?;
     tx.commit().await?;
 
-    tracing::info!(%case_id, "case withdrawn");
+    tracing::info!(%case_id, "sandbox case withdrawn");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -277,7 +311,8 @@ pub struct ActiveCase {
     created_at: DateTime<Utc>,
 }
 
-/// Every case that is currently protected. Only for the mock platform, which calls
+/// Every sandbox case that is currently protected. Only for the mock platform (a sandbox
+/// platform: live platforms get their own list in a later milestone), which calls
 /// it at start-up to rebuild its in-memory blocklist. Needs `authorization: Bearer <INTERNAL_TOKEN>`;
 /// answers 404 when the token is wrong or not configured, so the endpoint can't be found by probing.
 pub async fn active_hashes(
@@ -298,7 +333,13 @@ pub async fn active_hashes(
         return Err(ApiError::NotFound("not found".into()));
     }
     let cases: Vec<ActiveCase> = sqlx::query_as(
-        "SELECT case_id, hash_hex AS hash, created_at FROM hashes ORDER BY created_at",
+        r#"
+        SELECT h.case_id, h.hash_hex AS hash, h.created_at
+        FROM hashes h
+        JOIN cases c ON c.id = h.case_id
+        WHERE c.kind = 'sandbox' AND c.status = 'approved'
+        ORDER BY h.created_at
+        "#,
     )
     .fetch_all(&state.pool)
     .await?;

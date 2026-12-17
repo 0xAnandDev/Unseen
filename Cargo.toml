@@ -11,6 +11,7 @@ members = ["common", "api", "worker", "mock-platform"]
 unseen-common = { path = "common" }
 mock-platform = { path = "mock-platform" }
 
+argon2 = "0.6"
 axum = "0.8"
 chrono = { version = "0.4.45", features = ["serde"] }
 dotenvy = "0.15.7"

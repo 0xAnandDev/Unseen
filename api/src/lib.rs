@@ -4,7 +4,11 @@
 //! This file builds the app; `main.rs` only reads settings and starts it.
 //! Splitting it this way lets the integration tests in `tests/` run the real app.
 
+pub mod audit;
+pub mod cases;
+pub mod client_ip;
 pub mod error;
+pub mod intake;
 pub mod routes;
 
 use std::time::Duration;
@@ -24,10 +28,12 @@ use tower_http::{
     trace::TraceLayer,
 };
 use unseen_common::delivery_log::{DeliveryLogEntry, Stage};
-use unseen_common::job::{Event, Job};
+use unseen_common::job::Job;
 use unseen_common::queue::Queue;
 use uuid::Uuid;
 
+use crate::audit::Actor;
+use crate::cases::{CaseStatus, Transitioned};
 use crate::error::ApiError;
 
 /// Everything a request handler needs: the database, the job queue, and the demo links.
@@ -37,6 +43,29 @@ pub struct AppState {
     pub queue: Queue,
     pub demo: DemoLinks,
     pub web: WebSettings,
+    pub cases: CaseSettings,
+}
+
+/// Settings for cases and the audit log.
+#[derive(Clone, Default)]
+pub struct CaseSettings {
+    /// Sandbox (demo) cases expire this many hours after they were made (`CASE_TTL_HOURS`).
+    /// `None` keeps them until withdrawn.
+    pub sandbox_ttl_hours: Option<i64>,
+    /// Key for the HMAC of visitors' IPs in the audit log (`AUDIT_IP_KEY`).
+    /// `None` records no IP information at all.
+    pub audit_ip_key: Option<Vec<u8>>,
+}
+
+impl CaseSettings {
+    /// Read `CASE_TTL_HOURS` and `AUDIT_IP_KEY`. Empty counts as unset.
+    pub fn from_env() -> Self {
+        let get = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        CaseSettings {
+            sandbox_ttl_hours: get("CASE_TTL_HOURS").and_then(|h| h.trim().parse().ok()),
+            audit_ip_key: get("AUDIT_IP_KEY").map(|k| k.trim().as_bytes().to_vec()),
+        }
+    }
 }
 
 /// How the API faces the internet.
@@ -115,7 +144,11 @@ pub fn app(state: AppState) -> Router {
         .route("/hashes/search", post(routes::search_hash))
         .route("/hashes/{case_id}", delete(routes::withdraw_hash))
         .route("/hashes/{case_id}/deliveries", get(routes::deliveries))
-        .route("/demo/upload-check", post(routes::demo_upload_check));
+        .route("/demo/upload-check", post(routes::demo_upload_check))
+        .route("/cases", post(intake::create_case))
+        .route("/cases/{case_number}/status", get(intake::case_status))
+        .route("/cases/{case_number}/submit", post(intake::submit_case))
+        .route("/cases/{case_number}/withdraw", post(intake::withdraw_case));
 
     // Rate limiting per IP address: a burst of up to 10 requests,
     // then one more allowed every 500 ms. Extra requests get HTTP 429.
@@ -148,6 +181,7 @@ pub fn app(state: AppState) -> Router {
         .allow_headers([
             header::CONTENT_TYPE,
             HeaderName::from_static("x-secret-key"),
+            HeaderName::from_static(intake::PIN_HEADER),
         ])
         .max_age(Duration::from_secs(3600));
 
@@ -170,38 +204,54 @@ fn spawn_every_minute(task: impl Fn() + Send + 'static) {
     });
 }
 
-/// Delete cases created before `cutoff`, queueing a `hash.removed` webhook for each
-/// so the platform unblocks them too. Keeps a public demo from filling up.
-/// Returns how many were removed (at most 500 per call).
+/// Expire sandbox (demo) cases created before `cutoff`, queueing a `hash.removed`
+/// webhook for each so the platform unblocks them too. Keeps the public demo from
+/// filling up. The case rows stay, marked `expired`.
+/// Returns how many expired (at most 500 per call).
 pub async fn expire_cases_before(
     state: &AppState,
     cutoff: DateTime<Utc>,
 ) -> Result<usize, ApiError> {
     let mut tx = state.pool.begin().await?;
-    let expired: Vec<(Uuid, String)> = sqlx::query_as(
+    // SKIP LOCKED: a case a visitor is withdrawing right now is left for the next round.
+    let due: Vec<Uuid> = sqlx::query_scalar(
         r#"
-        DELETE FROM hashes WHERE case_id IN (
-            SELECT case_id FROM hashes WHERE created_at < $1 ORDER BY created_at LIMIT 500
-        )
-        RETURNING case_id, hash_hex
+        SELECT id FROM cases
+        WHERE kind = 'sandbox' AND status = 'approved' AND created_at < $1
+        ORDER BY created_at
+        LIMIT 500
+        FOR UPDATE SKIP LOCKED
         "#,
     )
     .bind(cutoff)
     .fetch_all(&mut *tx)
     .await?;
-    for (case_id, hash) in &expired {
-        let _ = state
-            .queue
-            .log_delivery(
-                *case_id,
-                &DeliveryLogEntry::new(Event::HashRemoved, Stage::Queued, 0),
-            )
-            .await;
-        state
-            .queue
-            .push(&Job::new(Event::HashRemoved, *case_id, hash))
-            .await?;
+    let actor = Actor::system();
+    for case_id in &due {
+        let moved = cases::transition(&mut tx, *case_id, None, CaseStatus::Expired, &actor).await?;
+        queue_platform_event(state, *case_id, &moved).await?;
     }
     tx.commit().await?;
-    Ok(expired.len())
+    Ok(due.len())
+}
+
+/// Queue the webhooks a state change calls for, one per fingerprint.
+/// Call before committing, so the change is undone if Redis can't take the jobs.
+pub async fn queue_platform_event(
+    state: &AppState,
+    case_id: Uuid,
+    moved: &Transitioned,
+) -> Result<(), ApiError> {
+    let Some(event) = moved.event else {
+        return Ok(());
+    };
+    for hash in &moved.hashes {
+        // Written before the job, so "queued" always comes first in the history.
+        let entry = DeliveryLogEntry::new(event, Stage::Queued, 0);
+        if let Err(e) = state.queue.log_delivery(case_id, &entry).await {
+            tracing::warn!(%case_id, error = %e, "could not record delivery history");
+        }
+        state.queue.push(&Job::new(event, case_id, hash)).await?;
+    }
+    Ok(())
 }

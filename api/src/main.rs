@@ -4,7 +4,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
-use unseen_api::{AppState, DemoLinks, WebSettings, app, expire_cases_before};
+use unseen_api::{AppState, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before};
 use unseen_common::queue::Queue;
 
 #[tokio::main]
@@ -48,16 +48,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue,
         demo: DemoLinks::from_env(),
         web: WebSettings::from_env(),
+        cases: CaseSettings::from_env(),
     };
+    if state.cases.audit_ip_key.is_none() {
+        tracing::warn!("AUDIT_IP_KEY is not set: the audit log records no IP information");
+    }
     if state.web.allowed_origins.is_empty() {
         tracing::info!("ALLOWED_ORIGINS is empty: browsers on other sites can't call this API");
     }
 
-    // A public demo deletes old cases (and unblocks them) after CASE_TTL_HOURS.
-    if let Some(hours) = std::env::var("CASE_TTL_HOURS")
-        .ok()
-        .and_then(|h| h.parse::<i64>().ok())
-    {
+    // A public demo expires old sandbox cases (and unblocks them) after CASE_TTL_HOURS.
+    if let Some(hours) = state.cases.sandbox_ttl_hours {
         tracing::info!(hours, "cases expire automatically");
         let state = state.clone();
         tokio::spawn(async move {
