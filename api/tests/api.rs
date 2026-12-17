@@ -16,7 +16,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
-use unseen_api::{AppState, DemoLinks, WebSettings, app, expire_cases_before};
+use unseen_api::{AppState, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before};
 use unseen_common::{
     delivery_log::Stage,
     job::Event,
@@ -58,6 +58,7 @@ async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
             queue: queue.clone(),
             demo,
             web,
+            cases: CaseSettings::default(),
         },
         queue,
     )
@@ -448,7 +449,7 @@ async fn old_cases_expire_and_are_unblocked() {
 
     // Pretend this case was made in the year 2000, and expire everything before 2001,
     // so the test never touches anyone's real data.
-    sqlx::query("UPDATE hashes SET created_at = '2000-01-01T00:00:00Z' WHERE case_id = $1")
+    sqlx::query("UPDATE cases SET created_at = '2000-01-01T00:00:00Z' WHERE id = $1")
         .bind(case_id)
         .execute(&pool)
         .await
@@ -467,7 +468,13 @@ async fn old_cases_expire_and_are_unblocked() {
     assert_eq!(
         expire_cases_before(&state, cutoff).await.unwrap(),
         0,
-        "already gone"
+        "already expired"
     );
+    let status: String = sqlx::query_scalar("SELECT status::text FROM cases WHERE id = $1")
+        .bind(case_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "expired", "the case is kept, marked expired");
     queue.clear().await.unwrap();
 }

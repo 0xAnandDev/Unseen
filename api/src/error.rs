@@ -19,6 +19,19 @@ pub enum ApiError {
     #[error("{0}")]
     NotFound(String),
 
+    /// The request is well formed but can't be accepted as it is (HTTP 422).
+    #[error("{0}")]
+    Unprocessable(String),
+
+    /// The case is not in a state that allows this, or changed meanwhile (HTTP 409).
+    #[error("{0}")]
+    Conflict(String),
+
+    /// Something failed on our side that isn't the database or Redis (HTTP 500).
+    /// The detail is logged, never sent.
+    #[error("internal error")]
+    Internal(String),
+
     /// A service this endpoint needs is missing or not answering (HTTP 503).
     #[error("{0}")]
     Unavailable(String),
@@ -38,6 +51,12 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Internal(detail) => {
+                tracing::error!(%detail, "internal error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Database(e) => {
                 // Log the real cause on the server, but don't leak it to clients.
