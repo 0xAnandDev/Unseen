@@ -9,7 +9,8 @@
 //! |---------------|------------------------------------------------|-------|--------------|
 //! | `standard`    | sandbox demo, search, deliveries, OpenAPI      | 10    | 1 per 0.5 s  |
 //! | `case_open`   | `POST /api/cases`                              | 5     | 1 per 60 s   |
-//! | `case_access` | `/api/cases/{case_number}/…` (recovery PIN)    | 10    | 1 per 6 s    |
+//! | `case_access` | `/api/cases/me/…` (case session)               | 10    | 1 per 6 s    |
+//! | `auth`        | `POST /api/auth/case-session` (sign-in)        | 5     | 1 per 12 s   |
 //!
 //! Every answer carries `X-RateLimit-Limit` (the burst), `X-RateLimit-Remaining` and
 //! `X-RateLimit-Reset` (seconds until the bucket is full again). A refused request gets
@@ -57,10 +58,11 @@ pub enum Tier {
     Standard,
     CaseOpen,
     CaseAccess,
+    Auth,
 }
 
 impl Tier {
-    pub const ALL: [Tier; 3] = [Tier::Standard, Tier::CaseOpen, Tier::CaseAccess];
+    pub const ALL: [Tier; 4] = [Tier::Standard, Tier::CaseOpen, Tier::CaseAccess, Tier::Auth];
 
     /// The name used in docs and in the OpenAPI `x-rate-limit-tier` field.
     pub fn name(self) -> &'static str {
@@ -68,6 +70,7 @@ impl Tier {
             Tier::Standard => "standard",
             Tier::CaseOpen => "case_open",
             Tier::CaseAccess => "case_access",
+            Tier::Auth => "auth",
         }
     }
 
@@ -77,6 +80,7 @@ impl Tier {
             Tier::Standard => 10,
             Tier::CaseOpen => 5,
             Tier::CaseAccess => 10,
+            Tier::Auth => 5,
         }
     }
 
@@ -86,14 +90,18 @@ impl Tier {
             Tier::Standard => Duration::from_millis(500),
             Tier::CaseOpen => Duration::from_secs(60),
             Tier::CaseAccess => Duration::from_secs(6),
+            // 5 per minute.
+            Tier::Auth => Duration::from_secs(12),
         }
     }
 
     /// The tier of a route, from its method and path template as written in the router
-    /// (e.g. `/api/cases/{case_number}/status`). The OpenAPI document uses this too.
+    /// (e.g. `/api/cases/me/status`). The OpenAPI document uses this too.
     pub fn for_route(method: &Method, path: &str) -> Tier {
         if path == "/api/cases" && method == Method::POST {
             Tier::CaseOpen
+        } else if path.starts_with("/api/auth/") {
+            Tier::Auth
         } else if path.starts_with("/api/cases/") {
             Tier::CaseAccess
         } else {
@@ -112,6 +120,7 @@ impl Tier {
             Tier::Standard => 0,
             Tier::CaseOpen => 1,
             Tier::CaseAccess => 2,
+            Tier::Auth => 3,
         }
     }
 }
@@ -122,7 +131,7 @@ type Limiter =
 /// One limiter per tier, shared by every request. Cheap to clone.
 #[derive(Clone)]
 pub struct RateLimits {
-    limiters: Arc<[Limiter; 3]>,
+    limiters: Arc<[Limiter; 4]>,
     behind_proxy: bool,
 }
 
@@ -261,7 +270,8 @@ mod tests {
         Router::new()
             .route("/api/hashes/search", post(|| async { "ok" }))
             .route("/api/cases", post(|| async { "ok" }))
-            .route("/api/cases/{case_number}/status", get(|| async { "ok" }))
+            .route("/api/cases/me/status", get(|| async { "ok" }))
+            .route("/api/auth/case-session", post(|| async { "ok" }))
             .route_layer(middleware::from_fn_with_state(limits, enforce))
     }
 
@@ -281,13 +291,12 @@ mod tests {
         use Tier::*;
         let cases = [
             (Method::POST, "/api/cases", CaseOpen),
-            (Method::GET, "/api/cases/{case_number}/status", CaseAccess),
-            (Method::POST, "/api/cases/{case_number}/submit", CaseAccess),
-            (
-                Method::POST,
-                "/api/cases/{case_number}/withdraw",
-                CaseAccess,
-            ),
+            (Method::POST, "/api/auth/case-session", Auth),
+            (Method::GET, "/api/cases/me", CaseAccess),
+            (Method::GET, "/api/cases/me/status", CaseAccess),
+            (Method::POST, "/api/cases/me/submit", CaseAccess),
+            (Method::POST, "/api/cases/me/withdraw", CaseAccess),
+            (Method::POST, "/api/cases/me/pin", CaseAccess),
             (Method::POST, "/api/hashes", Standard),
             (Method::POST, "/api/hashes/search", Standard),
             (Method::DELETE, "/api/hashes/{case_id}", Standard),
@@ -369,6 +378,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_in_allows_5_a_minute() {
+        let app = router(RateLimits::new(false));
+        let ip = [192, 0, 2, 5];
+        for i in 0..5 {
+            let res = app
+                .clone()
+                .oneshot(req(Method::POST, "/api/auth/case-session", ip))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "request {i}");
+        }
+        let res = app
+            .clone()
+            .oneshot(req(Method::POST, "/api/auth/case-session", ip))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(res.headers()[&X_RATELIMIT_LIMIT], "5");
+        let retry: u64 = res.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((11..=12).contains(&retry), "Retry-After {retry}");
+        // Using up sign-in leaves the session routes alone.
+        let res = app
+            .oneshot(req(Method::GET, "/api/cases/me/status", ip))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn tiers_and_visitors_count_separately() {
         let app = router(RateLimits::new(false));
         let ip = [192, 0, 2, 3];
@@ -386,7 +428,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
         // ...but their other tiers are untouched...
-        for path in ["/api/cases/UNS-1/status"] {
+        for path in ["/api/cases/me/status"] {
             let res = app
                 .clone()
                 .oneshot(req(Method::GET, path, ip))

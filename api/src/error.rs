@@ -8,7 +8,7 @@
 use axum::{
     Json,
     extract::rejection::{JsonRejection, PathRejection},
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -17,7 +17,7 @@ use utoipa::ToSchema;
 
 /// The body of every error answer.
 #[derive(Debug, Serialize, ToSchema)]
-#[schema(example = json!({ "error": "case not found or wrong recovery PIN", "code": "not_found" }))]
+#[schema(example = json!({ "error": "wrong case number or recovery PIN", "code": "unauthorized" }))]
 pub struct ErrorBody {
     /// What went wrong, in words that are fine to show to the user.
     pub error: String,
@@ -41,7 +41,14 @@ pub enum ErrorCode {
     UnsupportedMediaType,
     /// 413: the body is larger than the API accepts (32 KiB).
     PayloadTooLarge,
-    /// 404: no such thing, or a wrong key or PIN (deliberately the same answer).
+    /// 401: wrong case number or recovery PIN (deliberately the same answer).
+    Unauthorized,
+    /// 401: the case session token is missing, malformed, expired or no longer valid
+    /// (for example after a PIN change). Sign in again.
+    InvalidToken,
+    /// 403: the case session token doesn't carry the scope this needs.
+    InsufficientScope,
+    /// 404: no such thing, or a wrong key (deliberately the same answer).
     NotFound,
     /// 409: the case is not in a state that allows this.
     Conflict,
@@ -49,6 +56,8 @@ pub enum ErrorCode {
     Unprocessable,
     /// 429: too many requests from this address; see `Retry-After`.
     RateLimited,
+    /// 429: too many wrong PINs for this case, so sign-in is paused; see `Retry-After`.
+    CaseLocked,
     /// 500: something failed on the server. Nothing about it is sent.
     Internal,
     /// 503: a service this endpoint needs is missing or not answering.
@@ -62,6 +71,23 @@ pub enum ApiError {
     /// The client sent something invalid (HTTP 400).
     #[error("{0}")]
     BadRequest(String),
+
+    /// Wrong case number or PIN (HTTP 401, `unauthorized`).
+    #[error("{0}")]
+    Unauthorized(String),
+
+    /// No usable case session token (HTTP 401, `invalid_token`, with `WWW-Authenticate`).
+    #[error("{0}")]
+    InvalidToken(String),
+
+    /// The token lacks a scope (HTTP 403, `insufficient_scope`).
+    #[error("{0}")]
+    InsufficientScope(String),
+
+    /// Too many wrong PINs: sign-in to this case is paused (HTTP 429, `case_locked`,
+    /// with `Retry-After`).
+    #[error("too many wrong PINs for this case, try again in {}", wait_words(*retry_after_secs))]
+    CaseLocked { retry_after_secs: u64 },
 
     /// The thing asked for does not exist, or the key was wrong (HTTP 404).
     #[error("{0}")]
@@ -108,6 +134,10 @@ impl ApiError {
     pub fn status_and_code(&self) -> (StatusCode, ErrorCode) {
         match self {
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
+            ApiError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized),
+            ApiError::InvalidToken(_) => (StatusCode::UNAUTHORIZED, ErrorCode::InvalidToken),
+            ApiError::InsufficientScope(_) => (StatusCode::FORBIDDEN, ErrorCode::InsufficientScope),
+            ApiError::CaseLocked { .. } => (StatusCode::TOO_MANY_REQUESTS, ErrorCode::CaseLocked),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, ErrorCode::NotFound),
             ApiError::Unprocessable(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::Unprocessable)
@@ -145,8 +175,44 @@ impl IntoResponse for ApiError {
             _ => {}
         }
         let (status, code) = self.status_and_code();
-        error_response(status, code, self.to_string())
+        let mut res = error_response(status, code, self.to_string());
+        match &self {
+            ApiError::InvalidToken(_) => {
+                res.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(
+                        r#"Bearer realm="unseen-case", error="invalid_token""#,
+                    ),
+                );
+            }
+            ApiError::InsufficientScope(_) => {
+                res.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static(
+                        r#"Bearer realm="unseen-case", error="insufficient_scope""#,
+                    ),
+                );
+            }
+            ApiError::CaseLocked { retry_after_secs } => {
+                res.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from(*retry_after_secs));
+            }
+            _ => {}
+        }
+        res
     }
+}
+
+/// "45 seconds", "15 minutes", "2 hours": rounded up, for messages.
+fn wait_words(secs: u64) -> String {
+    let (n, unit) = if secs < 120 {
+        (secs.max(1), "second")
+    } else if secs < 2 * 3600 {
+        (secs.div_ceil(60), "minute")
+    } else {
+        (secs.div_ceil(3600), "hour")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 impl From<JsonRejection> for ApiError {
@@ -200,6 +266,20 @@ mod tests {
     fn every_error_carries_a_code() {
         let cases = [
             (ApiError::BadRequest("x".into()), 400, "bad_request"),
+            (ApiError::Unauthorized("x".into()), 401, "unauthorized"),
+            (ApiError::InvalidToken("x".into()), 401, "invalid_token"),
+            (
+                ApiError::InsufficientScope("x".into()),
+                403,
+                "insufficient_scope",
+            ),
+            (
+                ApiError::CaseLocked {
+                    retry_after_secs: 900,
+                },
+                429,
+                "case_locked",
+            ),
             (ApiError::NotFound("x".into()), 404, "not_found"),
             (ApiError::Unprocessable("x".into()), 422, "unprocessable"),
             (ApiError::Conflict("x".into()), 409, "conflict"),
@@ -211,6 +291,39 @@ mod tests {
             assert_eq!(s.as_u16(), status);
             assert_eq!(serde_json::to_value(c).unwrap(), code);
         }
+    }
+
+    #[test]
+    fn auth_errors_carry_their_headers() {
+        let res = ApiError::InvalidToken("x".into()).into_response();
+        assert!(
+            res.headers()[header::WWW_AUTHENTICATE]
+                .to_str()
+                .unwrap()
+                .starts_with("Bearer ")
+        );
+        let res = ApiError::CaseLocked {
+            retry_after_secs: 900,
+        }
+        .into_response();
+        assert_eq!(res.headers()[header::RETRY_AFTER], "900");
+    }
+
+    #[test]
+    fn lock_waits_read_naturally() {
+        assert_eq!(wait_words(0), "1 second");
+        assert_eq!(wait_words(1), "1 second");
+        assert_eq!(wait_words(90), "90 seconds");
+        assert_eq!(wait_words(900), "15 minutes");
+        assert_eq!(wait_words(901), "16 minutes");
+        assert_eq!(wait_words(24 * 3600), "24 hours");
+        assert_eq!(
+            ApiError::CaseLocked {
+                retry_after_secs: 900
+            }
+            .to_string(),
+            "too many wrong PINs for this case, try again in 15 minutes"
+        );
     }
 
     #[test]

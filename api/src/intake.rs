@@ -1,14 +1,14 @@
 //! The real intake flow: a person opens a case, confirms the attestation, and sends it
 //! for review. Nothing is sent to any platform until a reviewer approves it (Milestone 5).
 //!
-//! The person gets a case number and a recovery PIN, shown once. Until case sessions
-//! arrive (Milestone 3), the case number goes in the path and the PIN in the
-//! `x-recovery-pin` header.
+//! The person gets a case number and a recovery PIN, shown once. They trade those for
+//! a 15-minute case session at `POST /api/auth/case-session` (see `auth.rs`), and use
+//! it for everything under `/api/cases/me`.
 
 use axum::{
     Json,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderName, HeaderValue, StatusCode},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,14 +17,13 @@ use unseen_common::hash::normalize_hash;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::{CaseSessionToken, NO_STORE};
 use crate::cases::{self, CaseStatus, credentials};
 use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ErrorBody};
-use crate::extract::{Json as Body, Path};
+use crate::extract::Json as Body;
+use crate::session::{self, CaseSession, SCOPE_READ, SCOPE_WRITE};
 use crate::{AppState, audit, queue_platform_event};
-
-/// Header carrying the recovery PIN.
-pub const PIN_HEADER: &str = "x-recovery-pin";
 
 /// Attestation wordings the API accepts. The website shows the text for one of these
 /// and sends its version back, so we know exactly what the person agreed to.
@@ -32,9 +31,6 @@ pub const ATTESTATION_VERSIONS: &[&str] = &["2026-12-v1"];
 
 /// Most fingerprints one case may hold.
 pub const MAX_HASHES_PER_CASE: usize = 10;
-
-/// Same answer for every way a lookup can fail, so case numbers can't be probed.
-const NOT_FOUND: &str = "case not found or wrong recovery PIN";
 
 /// What the person confirms when opening a case. `is_depicted_or_authorized`,
 /// `content_is_intimate` and `good_faith` must be `true`.
@@ -67,13 +63,14 @@ pub struct CreatedCase {
     pub case_id: Uuid,
     #[schema(example = "UNS-7K4Q-9M2X-ZP3D")]
     pub case_number: String,
-    /// Shown once. Needed for everything the person does with the case later.
+    /// Shown once. With the case number, signs in at `POST /api/auth/case-session`.
     #[schema(example = "8F3K-Q2MZ-7TND-W1XA")]
     pub recovery_pin: String,
     pub status: CaseStatus,
     pub created_at: DateTime<Utc>,
 }
 
+/// A case's status.
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
 pub struct CaseView {
     pub case_id: Uuid,
@@ -82,6 +79,39 @@ pub struct CaseView {
     pub status: CaseStatus,
     pub status_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Everything the person may see about their own case.
+#[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
+pub struct CaseDetails {
+    pub case_id: Uuid,
+    #[schema(example = "UNS-7K4Q-9M2X-ZP3D")]
+    pub case_number: String,
+    pub status: CaseStatus,
+    pub status_changed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    /// How many fingerprints the case holds.
+    pub hash_count: i64,
+    /// The attestation wording they agreed to.
+    #[schema(example = "2026-12-v1")]
+    pub attestation_version: Option<String>,
+    pub attested_at: Option<DateTime<Utc>>,
+    /// When the recovery PIN was last changed; `null` if never.
+    pub pin_rotated_at: Option<DateTime<Utc>>,
+    /// When the current session ends.
+    #[sqlx(skip)]
+    pub session_expires_at: DateTime<Utc>,
+}
+
+/// A new recovery PIN, and a session to go on with (sessions from before the change end).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RotatedPin {
+    /// Shown once. The old PIN no longer works.
+    #[schema(example = "Q7WD-2M9X-KD4T-H8RA")]
+    pub recovery_pin: String,
+    pub pin_rotated_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub session: CaseSessionToken,
 }
 
 // ---------- POST /api/cases ----------
@@ -218,54 +248,87 @@ pub async fn create_case(
     ))
 }
 
-// ---------- GET /api/cases/{case_number}/status ----------
+// ---------- GET /api/cases/me ----------
 
-/// The case's current status.
+/// The signed-in case: status, fingerprint count, attestation and PIN dates.
 #[utoipa::path(
     get,
-    path = "/api/cases/{case_number}/status",
+    path = "/api/cases/me",
     tag = "cases",
-    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`; any case, dashes optional")),
-    security(("recovery_pin" = [])),
+    security(("case_session" = ["case:read"])),
+    responses(
+        (status = 200, description = "The case", body = CaseDetails),
+        (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `case:read` (`insufficient_scope`)", body = ErrorBody),
+    )
+)]
+pub async fn my_case(
+    State(state): State<AppState>,
+    session: CaseSession,
+) -> Result<Json<CaseDetails>, ApiError> {
+    session.require(SCOPE_READ)?;
+    let mut details: CaseDetails = sqlx::query_as(
+        r#"
+        SELECT c.id AS case_id, c.case_number, c.status, c.status_changed_at, c.created_at,
+               (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
+               a.attestation_version, a.attested_at, c.pin_rotated_at
+        FROM cases c
+        LEFT JOIN case_attestations a ON a.case_id = c.id
+        WHERE c.id = $1
+        "#,
+    )
+    .bind(session.case_id)
+    .fetch_one(&state.pool)
+    .await?;
+    details.session_expires_at = session.expires_at();
+    Ok(Json(details))
+}
+
+// ---------- GET /api/cases/me/status ----------
+
+/// The signed-in case's current status.
+#[utoipa::path(
+    get,
+    path = "/api/cases/me/status",
+    tag = "cases",
+    security(("case_session" = ["case:read"])),
     responses(
         (status = 200, description = "The case", body = CaseView),
-        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
-        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+        (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `case:read` (`insufficient_scope`)", body = ErrorBody),
     )
 )]
 pub async fn case_status(
     State(state): State<AppState>,
-    Path(case_number): Path<String>,
-    headers: HeaderMap,
+    session: CaseSession,
 ) -> Result<Json<CaseView>, ApiError> {
-    let case_id = authenticate(&state, &case_number, &headers).await?;
-    Ok(Json(load_view(&state, case_id).await?))
+    session.require(SCOPE_READ)?;
+    Ok(Json(load_view(&state, session.case_id).await?))
 }
 
-// ---------- POST /api/cases/{case_number}/submit ----------
+// ---------- POST /api/cases/me/submit ----------
 
-/// Send the case for review: `submitted -> pending_review`.
+/// Send the signed-in case for review: `submitted -> pending_review`.
 #[utoipa::path(
     post,
-    path = "/api/cases/{case_number}/submit",
+    path = "/api/cases/me/submit",
     tag = "cases",
-    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`")),
-    security(("recovery_pin" = [])),
+    security(("case_session" = ["case:write"])),
     responses(
         (status = 200, description = "Now `pending_review`", body = CaseView),
-        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
-        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+        (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `case:write` (`insufficient_scope`)", body = ErrorBody),
         (status = 409, description = "The case is not `submitted`", body = ErrorBody),
         (status = 422, description = "The case has no attestation or no fingerprint", body = ErrorBody),
     )
 )]
 pub async fn submit_case(
     State(state): State<AppState>,
-    Path(case_number): Path<String>,
+    session: CaseSession,
     ip: ClientIp,
-    headers: HeaderMap,
 ) -> Result<Json<CaseView>, ApiError> {
-    let case_id = authenticate(&state, &case_number, &headers).await?;
+    session.require(SCOPE_WRITE)?;
+    let case_id = session.case_id;
     let mut tx = state.pool.begin().await?;
     let (attested, hashes): (bool, i64) = sqlx::query_as(
         r#"
@@ -294,31 +357,30 @@ pub async fn submit_case(
     Ok(Json(load_view(&state, case_id).await?))
 }
 
-// ---------- POST /api/cases/{case_number}/withdraw ----------
+// ---------- POST /api/cases/me/withdraw ----------
 
-/// Withdraw the case from any state that isn't final. If it was approved,
+/// Withdraw the signed-in case from any state that isn't final. If it was approved,
 /// platforms are told to unblock its fingerprints.
 #[utoipa::path(
     post,
-    path = "/api/cases/{case_number}/withdraw",
+    path = "/api/cases/me/withdraw",
     tag = "cases",
-    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`")),
-    security(("recovery_pin" = [])),
+    security(("case_session" = ["case:write"])),
     responses(
         (status = 200, description = "Now `withdrawn`", body = CaseView),
-        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
-        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+        (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `case:write` (`insufficient_scope`)", body = ErrorBody),
         (status = 409, description = "The case is already final", body = ErrorBody),
         (status = 503, description = "The platform notification could not be queued; nothing changed", body = ErrorBody),
     )
 )]
 pub async fn withdraw_case(
     State(state): State<AppState>,
-    Path(case_number): Path<String>,
+    session: CaseSession,
     ip: ClientIp,
-    headers: HeaderMap,
 ) -> Result<Json<CaseView>, ApiError> {
-    let case_id = authenticate(&state, &case_number, &headers).await?;
+    session.require(SCOPE_WRITE)?;
+    let case_id = session.case_id;
     let mut tx = state.pool.begin().await?;
     let moved = cases::transition(
         &mut tx,
@@ -334,40 +396,90 @@ pub async fn withdraw_case(
     Ok(Json(load_view(&state, case_id).await?))
 }
 
-// ---------- helpers ----------
+// ---------- POST /api/cases/me/pin ----------
 
-/// Check the case number and the PIN in the `x-recovery-pin` header.
-/// Every failure gives the same 404 and takes about as long (one Argon2id check).
-async fn authenticate(
-    state: &AppState,
-    case_number: &str,
-    headers: &HeaderMap,
-) -> Result<Uuid, ApiError> {
-    let pin = headers
-        .get(PIN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::BadRequest(format!("missing {PIN_HEADER} header")))?
-        .to_string();
-    let found: Option<(Uuid, String)> = match credentials::normalize_case_number(case_number) {
-        Some(number) => {
-            sqlx::query_as(
-                "SELECT id, pin_hash FROM cases WHERE case_number = $1 AND kind = 'intake'",
-            )
-            .bind(number)
-            .fetch_optional(&state.pool)
-            .await?
-        }
-        None => None,
+/// Replace the recovery PIN with a new random one, shown only in this answer.
+/// The old PIN stops working, every earlier session ends, and any lock or count of
+/// wrong PINs is cleared. A new session comes back with it, so the person can go on.
+#[utoipa::path(
+    post,
+    path = "/api/cases/me/pin",
+    tag = "cases",
+    security(("case_session" = ["case:write"])),
+    responses(
+        (status = 200, description = "The new PIN (shown only this once) and a new session", body = RotatedPin,
+            headers(("Cache-Control" = String, description = "`no-store`"))),
+        (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `case:write` (`insufficient_scope`)", body = ErrorBody),
+    )
+)]
+pub async fn rotate_pin(
+    State(state): State<AppState>,
+    session: CaseSession,
+    ip: ClientIp,
+) -> Result<([(HeaderName, HeaderValue); 1], Json<RotatedPin>), ApiError> {
+    session.require(SCOPE_WRITE)?;
+    let case_id = session.case_id;
+    let recovery_pin = credentials::new_recovery_pin();
+    let pin_hash = {
+        let pin = recovery_pin.clone();
+        tokio::task::spawn_blocking(move || credentials::hash_pin(&pin))
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .map_err(|e| ApiError::Internal(e.to_string()))?
     };
-    let stored = found.as_ref().map(|(_, h)| h.clone());
-    let ok = tokio::task::spawn_blocking(move || credentials::verify_pin(&pin, stored.as_deref()))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    match found {
-        Some((id, _)) if ok => Ok(id),
-        _ => Err(ApiError::NotFound(NOT_FOUND.into())),
-    }
+
+    let mut tx = state.pool.begin().await?;
+    // Guarded by the PIN version the session was issued for, so two rotations racing
+    // with the same session can't both succeed.
+    let rotated_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"
+        UPDATE cases
+        SET pin_hash = $2, pin_rotated_at = clock_timestamp(),
+            failed_pin_attempts = 0, locked_until = NULL
+        WHERE id = $1 AND kind = 'intake'
+          AND COALESCE((EXTRACT(EPOCH FROM pin_rotated_at) * 1000000)::int8, 0) = $3
+        RETURNING pin_rotated_at
+        "#,
+    )
+    .bind(case_id)
+    .bind(&pin_hash)
+    .bind(session.claims.pv)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(pin_rotated_at) = rotated_at else {
+        return Err(ApiError::InvalidToken(
+            "this session ended because the recovery PIN changed, sign in again".into(),
+        ));
+    };
+    audit::append(
+        &mut tx,
+        &ip.victim(&state),
+        "case.pin_rotated",
+        Some(case_id),
+        json!({ "ended_session": session.claims.jti }),
+    )
+    .await?;
+    tx.commit().await?;
+
+    let issued = session::issue(
+        &state.auth.case_jwt_key,
+        case_id,
+        session::pin_version(Some(pin_rotated_at)),
+        Utc::now().timestamp(),
+    );
+    tracing::info!(%case_id, "recovery PIN rotated");
+    Ok((
+        NO_STORE,
+        Json(RotatedPin {
+            recovery_pin,
+            pin_rotated_at,
+            session: CaseSessionToken::from_issued(&issued),
+        }),
+    ))
 }
+
+// ---------- helpers ----------
 
 async fn load_view(state: &AppState, case_id: Uuid) -> Result<CaseView, ApiError> {
     Ok(sqlx::query_as(
