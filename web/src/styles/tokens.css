@@ -1,0 +1,41 @@
+/* Design tokens. Editorial monochrome: white, warm stone, matte charcoal.
+   Colour is only used for state (a small dot or a word), never as a fill or a glow. */
+:root {
+  /* Surfaces */
+  --white: #ffffff;
+  --stone: #f5f5f4;
+  --stone-2: #ededeb;
+  --line: #e4e4e1;
+
+  /* Ink */
+  --ink: #141414;
+  --ink-2: #1e1e1e;
+  --ink-hover: #2a2a2a;
+  --grey-1: #4a4a48;
+  --grey-2: #6f6f73; /* a touch darker than planned so small text stays AA on stone */
+  --grey-3: #a3a3a0;
+  --on-dark-2: rgba(255, 255, 255, 0.64);
+  --on-dark-line: rgba(255, 255, 255, 0.12);
+
+  /* State */
+  --ok: #2f6b4f;
+  --warn: #8a6a1f;
+  --bad: #9a3b32;
+
+  /* Type */
+  --sans: "Plus Jakarta Sans Variable", "Plus Jakarta Sans", system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
+
+  /* Shape and space */
+  --r-card: 12px;
+  --r-input: 8px;
+  --nav-h: 72px;
+  --maxw: 1200px;
+  --pad: clamp(24px, 4vw, 48px);
+  --section: clamp(96px, 12vw, 160px);
+
+  /* Motion */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  color-scheme: light;
+}
