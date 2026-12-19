@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unseen API",
-    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -420,37 +420,44 @@
         }
       }
     },
-    "/api/cases/{case_number}/status": {
-      "get": {
+    "/api/auth/case-session": {
+      "post": {
         "tags": [
           "cases"
         ],
-        "summary": "The case's current status.",
-        "operationId": "case_status",
-        "parameters": [
-          {
-            "name": "case_number",
-            "in": "path",
-            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`; any case, dashes optional",
-            "required": true,
-            "schema": {
-              "type": "string"
+        "summary": "Sign in with the case number and recovery PIN. Returns a 15-minute case session token.",
+        "operationId": "case_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaseCredentials"
+              }
             }
-          }
-        ],
+          },
+          "required": true
+        },
         "responses": {
           "200": {
-            "description": "The case",
+            "description": "Signed in",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CaseView"
+                  "$ref": "#/components/schemas/CaseSessionToken"
                 }
               }
             }
           },
-          "400": {
-            "description": "Missing `x-recovery-pin` header",
+          "401": {
+            "description": "Unknown case number or wrong PIN, same answer for both (`code`: `unauthorized`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -459,8 +466,77 @@
               }
             }
           },
-          "404": {
-            "description": "Unknown case number or wrong PIN (same answer)",
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "The body has the wrong shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address (`rate_limited`), or too many wrong PINs for this case (`case_locked`: 15 minutes after 5, doubling up to 24 hours). See `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds until sign-in is possible again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 5,
+          "name": "auth",
+          "replenish_every_ms": 12000
+        }
+      }
+    },
+    "/api/cases/me": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The signed-in case: status, fingerprint count, attestation and PIN dates.",
+        "operationId": "my_case",
+        "responses": {
+          "200": {
+            "description": "The case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:read` (`insufficient_scope`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -475,7 +551,9 @@
         },
         "security": [
           {
-            "recovery_pin": []
+            "case_session": [
+              "case:read"
+            ]
           }
         ],
         "x-rate-limit-tier": {
@@ -485,24 +563,69 @@
         }
       }
     },
-    "/api/cases/{case_number}/submit": {
+    "/api/cases/me/status": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The signed-in case's current status.",
+        "operationId": "case_status",
+        "responses": {
+          "200": {
+            "description": "The case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/me/submit": {
       "post": {
         "tags": [
           "cases"
         ],
-        "summary": "Send the case for review: `submitted -> pending_review`.",
+        "summary": "Send the signed-in case for review: `submitted -> pending_review`.",
         "operationId": "submit_case",
-        "parameters": [
-          {
-            "name": "case_number",
-            "in": "path",
-            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Now `pending_review`",
@@ -514,8 +637,8 @@
               }
             }
           },
-          "400": {
-            "description": "Missing `x-recovery-pin` header",
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -524,8 +647,8 @@
               }
             }
           },
-          "404": {
-            "description": "Unknown case number or wrong PIN (same answer)",
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -560,7 +683,9 @@
         },
         "security": [
           {
-            "recovery_pin": []
+            "case_session": [
+              "case:write"
+            ]
           }
         ],
         "x-rate-limit-tier": {
@@ -570,24 +695,13 @@
         }
       }
     },
-    "/api/cases/{case_number}/withdraw": {
+    "/api/cases/me/withdraw": {
       "post": {
         "tags": [
           "cases"
         ],
-        "summary": "Withdraw the case from any state that isn't final. If it was approved,\nplatforms are told to unblock its fingerprints.",
+        "summary": "Withdraw the signed-in case from any state that isn't final. If it was approved,\nplatforms are told to unblock its fingerprints.",
         "operationId": "withdraw_case",
-        "parameters": [
-          {
-            "name": "case_number",
-            "in": "path",
-            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Now `withdrawn`",
@@ -599,8 +713,8 @@
               }
             }
           },
-          "400": {
-            "description": "Missing `x-recovery-pin` header",
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -609,8 +723,8 @@
               }
             }
           },
-          "404": {
-            "description": "Unknown case number or wrong PIN (same answer)",
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -645,7 +759,73 @@
         },
         "security": [
           {
-            "recovery_pin": []
+            "case_session": [
+              "case:write"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/me/pin": {
+      "post": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Replace the recovery PIN with a new random one, shown only in this answer.\nThe old PIN stops working, every earlier session ends, and any lock or count of\nwrong PINs is cleared. A new session comes back with it, so the person can go on.",
+        "operationId": "rotate_pin",
+        "responses": {
+          "200": {
+            "description": "The new PIN (shown only this once) and a new session",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotatedPin"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:write"
+            ]
           }
         ],
         "x-rate-limit-tier": {
@@ -727,6 +907,118 @@
           }
         }
       },
+      "CaseCredentials": {
+        "type": "object",
+        "required": [
+          "case_number",
+          "recovery_pin"
+        ],
+        "properties": {
+          "case_number": {
+            "type": "string",
+            "description": "Any case, dashes optional.",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "recovery_pin": {
+            "type": "string",
+            "description": "Any case, dashes optional; `I`/`L` read as `1`, `O` as `0`.",
+            "example": "8F3K-Q2MZ-7TND-W1XA"
+          }
+        }
+      },
+      "CaseDetails": {
+        "type": "object",
+        "description": "Everything the person may see about their own case.",
+        "required": [
+          "case_id",
+          "case_number",
+          "status",
+          "status_changed_at",
+          "created_at",
+          "hash_count",
+          "session_expires_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "status_changed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "hash_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many fingerprints the case holds."
+          },
+          "attestation_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attestation wording they agreed to.",
+            "example": "2026-12-v1"
+          },
+          "attested_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pin_rotated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the recovery PIN was last changed; `null` if never."
+          },
+          "session_expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the current session ends."
+          }
+        }
+      },
+      "CaseSessionToken": {
+        "type": "object",
+        "description": "A case session token.",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "A JWT (`HS256`, `aud` = `unseen-case`, `sub` = case ID, `scope` = `[\"case:read\", \"case:write\"]`).\nSend it as `Authorization: Bearer <access_token>`."
+          },
+          "token_type": {
+            "type": "string",
+            "description": "Always `Bearer`.",
+            "example": "Bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until it expires: 900.",
+            "example": 900
+          }
+        }
+      },
       "CaseStatus": {
         "type": "string",
         "description": "Where a case is in its lifecycle. Only `approved` cases are sent to platforms.",
@@ -741,6 +1033,7 @@
       },
       "CaseView": {
         "type": "object",
+        "description": "A case's status.",
         "required": [
           "case_id",
           "case_number",
@@ -790,7 +1083,7 @@
           },
           "recovery_pin": {
             "type": "string",
-            "description": "Shown once. Needed for everything the person does with the case later.",
+            "description": "Shown once. With the case number, signs in at `POST /api/auth/case-session`.",
             "example": "8F3K-Q2MZ-7TND-W1XA"
           },
           "status": {
@@ -886,8 +1179,8 @@
           }
         },
         "example": {
-          "code": "not_found",
-          "error": "case not found or wrong recovery PIN"
+          "code": "unauthorized",
+          "error": "wrong case number or recovery PIN"
         }
       },
       "ErrorCode": {
@@ -900,10 +1193,14 @@
           "invalid_path",
           "unsupported_media_type",
           "payload_too_large",
+          "unauthorized",
+          "invalid_token",
+          "insufficient_scope",
           "not_found",
           "conflict",
           "unprocessable",
           "rate_limited",
+          "case_locked",
           "internal",
           "unavailable",
           "queue_unavailable"
@@ -971,6 +1268,32 @@
             "minItems": 1
           }
         }
+      },
+      "RotatedPin": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CaseSessionToken"
+          },
+          {
+            "type": "object",
+            "required": [
+              "recovery_pin",
+              "pin_rotated_at"
+            ],
+            "properties": {
+              "recovery_pin": {
+                "type": "string",
+                "description": "Shown once. The old PIN no longer works.",
+                "example": "Q7WD-2M9X-KD4T-H8RA"
+              },
+              "pin_rotated_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        ],
+        "description": "A new recovery PIN, and a session to go on with (sessions from before the change end)."
       },
       "SearchQuery": {
         "type": "object",
@@ -1177,11 +1500,11 @@
       }
     },
     "securitySchemes": {
-      "recovery_pin": {
-        "type": "apiKey",
-        "in": "header",
-        "name": "x-recovery-pin",
-        "description": "The case's recovery PIN, returned once by `POST /api/cases`"
+      "case_session": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "A 15-minute case session from `POST /api/auth/case-session`. Scopes: `case:read`, `case:write`"
       },
       "secret_key": {
         "type": "apiKey",
@@ -1198,7 +1521,7 @@
     },
     {
       "name": "cases",
-      "description": "Real reports: wait for review before any platform hears of them. Needs the case number and recovery PIN"
+      "description": "Real reports: wait for review before any platform hears of them. Sign in with the case number and recovery PIN to get a case session"
     },
     {
       "name": "service",
