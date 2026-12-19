@@ -46,6 +46,7 @@ services:
       PORT: "8080"
       PLATFORM_URL: http://mock-platform:9000           # for the website's "upload" check
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-dev-internal-token}
+      JWT_CASE_KEY: ${JWT_CASE_KEY:?set JWT_CASE_KEY in .env (64 hex characters)}
     ports:
       - "8080:8080"
     depends_on:

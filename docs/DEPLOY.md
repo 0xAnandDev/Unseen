@@ -84,6 +84,7 @@ ALLOWED_ORIGINS=https://unseen.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 AUDIT_IP_KEY=<a third secret, made like the two in step 0>
+JWT_CASE_KEY=<a fourth secret, made the same way; required, the API won't start without it>
 ```
 `ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
 

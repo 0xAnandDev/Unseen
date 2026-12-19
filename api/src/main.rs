@@ -4,7 +4,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
-use unseen_api::{AppState, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before};
+use unseen_api::{
+    AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before,
+};
 use unseen_common::queue::Queue;
 
 #[tokio::main]
@@ -23,6 +25,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set (see .env.example)");
     let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL must be set (see .env.example)");
+    // Checked before connecting to anything, so a missing key fails fast.
+    let auth = AuthSettings::from_env()?;
     let prefix = std::env::var("QUEUE_PREFIX").unwrap_or_else(|_| "unseen".into());
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -49,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         demo: DemoLinks::from_env(),
         web: WebSettings::from_env(),
         cases: CaseSettings::from_env(),
+        auth,
     };
     if state.cases.audit_ip_key.is_none() {
         tracing::warn!("AUDIT_IP_KEY is not set: the audit log records no IP information");

@@ -22,14 +22,14 @@ use utoipa::{
         self, ContentBuilder, HeaderBuilder, Ref, RefOr, ResponseBuilder,
         extensions::Extensions,
         schema::{ObjectBuilder, Type},
-        security::{ApiKey, ApiKeyValue, SecurityScheme},
+        security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme},
     },
 };
 use uuid::Uuid;
 
 use crate::error::{ErrorBody, ErrorCode};
 use crate::limits::Tier;
-use crate::{MAX_BODY_BYTES, cases, intake, routes};
+use crate::{MAX_BODY_BYTES, auth, cases, intake, routes};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -37,6 +37,9 @@ use crate::{MAX_BODY_BYTES, cases, intake, routes};
         title = "Unseen API",
         description = "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\n\
 Every error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\n\
+Real cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at \
+`POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. \
+After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n\
 `/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries \
 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused \
 request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\n\
@@ -51,15 +54,18 @@ Demo only: not connected to real platforms.",
         routes::deliveries,
         routes::demo_upload_check,
         intake::create_case,
+        auth::case_session,
+        intake::my_case,
         intake::case_status,
         intake::submit_case,
         intake::withdraw_case,
+        intake::rotate_pin,
         openapi_json,
     ),
     components(schemas(ErrorBody, ErrorCode, cases::CaseStatus)),
     tags(
         (name = "sandbox", description = "The public demo: approved at once, only sent to sandbox platforms, expires after a day"),
-        (name = "cases", description = "Real reports: wait for review before any platform hears of them. Needs the case number and recovery PIN"),
+        (name = "cases", description = "Real reports: wait for review before any platform hears of them. Sign in with the case number and recovery PIN to get a case session"),
         (name = "service", description = "Health and this document"),
     ),
     modifiers(&Conventions),
@@ -156,11 +162,17 @@ impl Modify for Conventions {
             ))),
         );
         components.add_security_scheme(
-            "recovery_pin",
-            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
-                crate::intake::PIN_HEADER,
-                "The case's recovery PIN, returned once by `POST /api/cases`",
-            ))),
+            "case_session",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("JWT")
+                    .description(Some(
+                        "A 15-minute case session from `POST /api/auth/case-session`. \
+                         Scopes: `case:read`, `case:write`",
+                    ))
+                    .build(),
+            ),
         );
         let error_json = || {
             ContentBuilder::new()
@@ -225,10 +237,11 @@ impl Modify for Conventions {
                         )
                         .build(),
                 );
-                op.responses.responses.insert(
-                    "429".into(),
-                    RefOr::Ref(Ref::new("#/components/responses/RateLimited")),
-                );
+                // Sign-in documents its own 429 (it can also be `case_locked`).
+                op.responses
+                    .responses
+                    .entry("429".into())
+                    .or_insert_with(|| RefOr::Ref(Ref::new("#/components/responses/RateLimited")));
                 if op.request_body.is_some() {
                     op.responses.responses.insert(
                         "413".into(),
@@ -277,9 +290,12 @@ mod tests {
             ("get", "/api/hashes/{case_id}/deliveries"),
             ("post", "/api/demo/upload-check"),
             ("post", "/api/cases"),
-            ("get", "/api/cases/{case_number}/status"),
-            ("post", "/api/cases/{case_number}/submit"),
-            ("post", "/api/cases/{case_number}/withdraw"),
+            ("post", "/api/auth/case-session"),
+            ("get", "/api/cases/me"),
+            ("get", "/api/cases/me/status"),
+            ("post", "/api/cases/me/submit"),
+            ("post", "/api/cases/me/withdraw"),
+            ("post", "/api/cases/me/pin"),
             ("get", "/api/openapi.json"),
         ];
         let paths = doc["paths"].as_object().unwrap();
@@ -306,6 +322,39 @@ mod tests {
             doc["paths"]["/api/cases"]["post"]["responses"]["413"]["$ref"],
             "#/components/responses/PayloadTooLarge"
         );
+        // The PIN header routes are gone; the session routes take a bearer token.
+        let paths: Vec<&String> = paths.keys().collect();
+        assert!(
+            !paths.iter().any(|p| p.contains("{case_number}")),
+            "{paths:?}"
+        );
+        let auth = &doc["paths"]["/api/auth/case-session"]["post"];
+        assert_eq!(auth["x-rate-limit-tier"]["name"], "auth");
+        assert_eq!(auth["x-rate-limit-tier"]["burst"], 5);
+        assert!(auth["responses"]["401"].is_object());
+        assert!(auth["responses"]["429"]["headers"]["Retry-After"].is_object());
+        let scheme = &doc["components"]["securitySchemes"]["case_session"];
+        assert_eq!(scheme["scheme"], "bearer");
+        assert_eq!(scheme["bearerFormat"], "JWT");
+        assert!(doc["components"]["securitySchemes"]["recovery_pin"].is_null());
+        for (method, path, scope) in [
+            ("get", "/api/cases/me", "case:read"),
+            ("get", "/api/cases/me/status", "case:read"),
+            ("post", "/api/cases/me/submit", "case:write"),
+            ("post", "/api/cases/me/withdraw", "case:write"),
+            ("post", "/api/cases/me/pin", "case:write"),
+        ] {
+            let op = &doc["paths"][path][method];
+            assert_eq!(
+                op["security"][0]["case_session"][0], scope,
+                "{method} {path}"
+            );
+            assert_eq!(
+                op["x-rate-limit-tier"]["name"], "case_access",
+                "{method} {path}"
+            );
+            assert!(op["responses"]["401"].is_object(), "{method} {path}");
+        }
     }
 
     #[test]
@@ -337,6 +386,10 @@ mod tests {
             "payload_too_large",
             "not_found",
             "invalid_json",
+            "unauthorized",
+            "invalid_token",
+            "insufficient_scope",
+            "case_locked",
         ] {
             assert!(codes.contains(code), "{code} missing from {codes}");
         }

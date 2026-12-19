@@ -16,7 +16,9 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
-use unseen_api::{AppState, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before};
+use unseen_api::{
+    AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before,
+};
 use unseen_common::{
     delivery_log::Stage,
     job::Event,
@@ -59,6 +61,7 @@ async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
             demo,
             web,
             cases: CaseSettings::default(),
+            auth: AuthSettings::random(),
         },
         queue,
     )

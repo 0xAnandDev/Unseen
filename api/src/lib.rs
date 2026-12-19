@@ -5,6 +5,7 @@
 //! Splitting it this way lets the integration tests in `tests/` run the real app.
 
 pub mod audit;
+pub mod auth;
 pub mod cases;
 pub mod client_ip;
 pub mod error;
@@ -13,6 +14,7 @@ pub mod intake;
 pub mod limits;
 pub mod openapi;
 pub mod routes;
+pub mod session;
 
 use std::time::Duration;
 
@@ -39,6 +41,7 @@ use crate::audit::Actor;
 use crate::cases::{CaseStatus, Transitioned};
 use crate::error::{ApiError, ErrorCode, error_response};
 use crate::limits::RateLimits;
+use crate::session::CaseJwtKey;
 
 /// The largest request body the API reads: 32 KiB. A case with ten fingerprints and an
 /// attestation is about 1 KiB, so this leaves plenty of room and stops memory abuse.
@@ -52,6 +55,35 @@ pub struct AppState {
     pub demo: DemoLinks,
     pub web: WebSettings,
     pub cases: CaseSettings,
+    pub auth: AuthSettings,
+}
+
+/// Keys for signing people in.
+#[derive(Clone, Debug)]
+pub struct AuthSettings {
+    /// Signs case session tokens (`JWT_CASE_KEY`, 64 hex characters). Changing it
+    /// ends every open case session.
+    pub case_jwt_key: CaseJwtKey,
+}
+
+impl AuthSettings {
+    /// Read `JWT_CASE_KEY`. Required: the API won't start without a valid one.
+    pub fn from_env() -> Result<Self, String> {
+        let key = std::env::var("JWT_CASE_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or("JWT_CASE_KEY must be set: 64 random hex characters (see .env.example)")?;
+        Ok(AuthSettings {
+            case_jwt_key: CaseJwtKey::from_hex(&key)?,
+        })
+    }
+
+    /// A random key, for tests.
+    pub fn random() -> Self {
+        AuthSettings {
+            case_jwt_key: CaseJwtKey::generate(),
+        }
+    }
 }
 
 /// Settings for cases and the audit log.
@@ -161,9 +193,12 @@ pub fn app(state: AppState) -> Router {
         .route("/hashes/{case_id}/deliveries", get(routes::deliveries))
         .route("/demo/upload-check", post(routes::demo_upload_check))
         .route("/cases", post(intake::create_case))
-        .route("/cases/{case_number}/status", get(intake::case_status))
-        .route("/cases/{case_number}/submit", post(intake::submit_case))
-        .route("/cases/{case_number}/withdraw", post(intake::withdraw_case))
+        .route("/auth/case-session", post(auth::case_session))
+        .route("/cases/me", get(intake::my_case))
+        .route("/cases/me/status", get(intake::case_status))
+        .route("/cases/me/submit", post(intake::submit_case))
+        .route("/cases/me/withdraw", post(intake::withdraw_case))
+        .route("/cases/me/pin", post(intake::rotate_pin))
         .route("/openapi.json", get(openapi::openapi_json))
         // `route_layer`: only matched routes are counted, and the route is known.
         .route_layer(middleware::from_fn_with_state(limits, limits::enforce));
@@ -174,8 +209,8 @@ pub fn app(state: AppState) -> Router {
         .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([
             header::CONTENT_TYPE,
+            header::AUTHORIZATION,
             HeaderName::from_static("x-secret-key"),
-            HeaderName::from_static(intake::PIN_HEADER),
         ])
         // So the website can read Retry-After and the X-RateLimit-* headers.
         .expose_headers(limits::EXPOSED_HEADERS)

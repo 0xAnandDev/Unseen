@@ -12,6 +12,8 @@ unseen-common = { path = "common" }
 mock-platform = { path = "mock-platform" }
 
 argon2 = "0.6"
+# URL-safe base64 for the case-session JWTs (signed with hmac + sha2 below).
+base64 = "0.22"
 axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 dotenvy = "0.15.7"

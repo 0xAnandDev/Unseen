@@ -11,7 +11,7 @@ WEBHOOK_SECRET=<64 random hex characters>
 INTERNAL_TOKEN=<a different 64 random hex characters>
 ```
 
-The `api` service also needs `AUDIT_IP_KEY`: a third 64-hex value, made the same way. It is only used by the API, so it can be set on that service directly.
+The `api` service also needs `AUDIT_IP_KEY` and `JWT_CASE_KEY`: a third and a fourth 64-hex value, made the same way. They are only used by the API, so they can be set on that service directly. `JWT_CASE_KEY` is required (the API won't start without exactly 64 hex characters) and signs victims' 15-minute case sessions; changing it signs everyone out.
 
 ## Railway service "api" (start command: unseen-api)
 
@@ -25,6 +25,7 @@ ALLOWED_ORIGINS=https://<your-project>.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 AUDIT_IP_KEY=<a third 64 random hex characters>
+JWT_CASE_KEY=<a fourth 64 random hex characters>
 ```
 
 ## Railway service "worker" (start command: unseen-worker)

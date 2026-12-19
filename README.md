@@ -23,9 +23,19 @@ To try it, open the website, go to **See it work** and press **Use a sample phot
 ### Two kinds of case
 
 - **Sandbox** (the website's demo, `/api/hashes`): goes to the demo platform at once and expires after `CASE_TTL_HOURS`. Only sandbox cases can be searched.
-- **Intake** (real reports, `/api/cases`): the person confirms a good-faith attestation and gets a case number plus a one-time recovery PIN. The case then moves through `submitted → pending_review → approved`, or ends as `rejected`, `withdrawn` or `expired`. **No platform hears about an intake case until a reviewer approves it**, so random or public images can't be pushed into blocklists. Review endpoints arrive in a later milestone; until then intake cases wait in `pending_review`.
+- **Intake** (real reports, `/api/cases`): the person confirms a good-faith attestation and gets a case number plus a one-time recovery PIN. With those two they sign in for a short **case session** and manage the case under `/api/cases/me`. The case then moves through `submitted → pending_review → approved`, or ends as `rejected`, `withdrawn` or `expired`. **No platform hears about an intake case until a reviewer approves it**, so random or public images can't be pushed into blocklists. Review endpoints arrive in a later milestone; until then intake cases wait in `pending_review`.
 
 Every change to a case is written to an append-only `audit_logs` table in the same transaction. Each row carries a SHA-256 digest chained to the row before it, so an edited or deleted row is detectable, and the database refuses `UPDATE`, `DELETE` and `TRUNCATE` on it. Visitors' IPs are stored only as an HMAC (`AUDIT_IP_KEY`).
+
+### Case sessions
+
+`POST /api/auth/case-session` with `{ "case_number": "...", "recovery_pin": "..." }` returns `{ "access_token": "...", "token_type": "Bearer", "expires_in": 900 }`. The token is a JWT signed with HS256 and `JWT_CASE_KEY`: `aud = "unseen-case"`, `sub` = the case ID, `scope = ["case:read", "case:write"]`, a random `jti`, and a 15-minute expiry. Send it as `Authorization: Bearer <token>` to every `/api/cases/me/...` route.
+
+- An unknown case number and a wrong PIN get the same `401 unauthorized` and take as long (the unknown case is checked against a dummy Argon2id hash).
+- Wrong PINs are counted per case. The 5th in a row locks the case for 15 minutes, and each further 5 lock it again for twice as long (30 min, 1 h, 2 h, ...), never more than 24 hours. While locked no PIN is checked and the answer is `429 case_locked` with `Retry-After`. A correct PIN resets the count. The attempt is counted before the PIN is checked, so parallel guesses can't slip past the lock. Locks and sign-ins are written to the audit log.
+- `POST /api/cases/me/pin` replaces the PIN with a new random one, shown once, and returns a new session. Every older session stops working at once (tokens carry the PIN version, which is checked on every request), and any lock is cleared.
+- A token that is missing, expired, signed with another key, for another audience, uses any algorithm but HS256, or predates a PIN change gets `401 invalid_token` with `WWW-Authenticate: Bearer`. A token without the scope a route needs gets `403 insufficient_scope`.
+- Token and PIN answers carry `Cache-Control: no-store`. Changing `JWT_CASE_KEY` ends every open session.
 
 ## How well matching works
 
@@ -108,9 +118,12 @@ The four Rust folders are one Cargo **workspace**, so `cargo build` / `cargo tes
 | `POST` | `/api/demo/upload-check` | `{ "hashes": [...] }` (up to 10): asks the mock platform whether each upload would be blocked. Needs `PLATFORM_URL` |
 | `GET` | `/internal/active-hashes` | Every active sandbox case, for the mock platform to rebuild its blocklist. Needs `authorization: Bearer <INTERNAL_TOKEN>`, otherwise 404 |
 | `POST` | `/api/cases` | Opens an intake case `{ "attestation": {...}, "hashes": [...] }` (1 to 10), returns `case_number` and a one-time `recovery_pin`. Queues nothing |
-| `GET` | `/api/cases/{case_number}/status` | The case's status. Needs header `x-recovery-pin` |
-| `POST` | `/api/cases/{case_number}/submit` | `submitted → pending_review`. Needs `x-recovery-pin` |
-| `POST` | `/api/cases/{case_number}/withdraw` | Withdraws from any non-final state; platforms are told only if it was approved. Needs `x-recovery-pin` |
+| `POST` | `/api/auth/case-session` | Signs in `{ "case_number": "...", "recovery_pin": "..." }`, returns a 15-minute case session `{ "access_token", "token_type", "expires_in": 900 }` (see [Case sessions](#case-sessions)) |
+| `GET` | `/api/cases/me` | The signed-in case: status, number of fingerprints, attestation version and date, last PIN change, session end. Needs `case:read` |
+| `GET` | `/api/cases/me/status` | The case's status. Needs `case:read` |
+| `POST` | `/api/cases/me/submit` | `submitted → pending_review`. Needs `case:write` |
+| `POST` | `/api/cases/me/withdraw` | Withdraws from any non-final state; platforms are told only if it was approved. Needs `case:write` |
+| `POST` | `/api/cases/me/pin` | Replaces the recovery PIN (the new one is shown once) and returns a new session; older sessions end. Needs `case:write` |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of all of the above. A copy is kept in [docs/openapi.json](docs/openapi.json) |
 
 The attestation (version `2026-12-v1`):
@@ -126,11 +139,11 @@ The attestation (version `2026-12-v1`):
 }
 ```
 
-`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` may be `null` (not sure); `shared_without_consent: false` means threatened but not yet shared. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. A wrong PIN and an unknown case number get the same `404`.
+`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` may be `null` (not sure); `shared_without_consent: false` means threatened but not yet shared. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
 
 Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted.
 
-**Errors** always look like `{ "error": "case not found or wrong recovery PIN", "code": "not_found" }`. `error` is a sentence that is fine to show; `code` is a fixed word for programs (`bad_request`, `invalid_json`, `invalid_body`, `invalid_path`, `unsupported_media_type`, `payload_too_large`, `not_found`, `conflict`, `unprocessable`, `rate_limited`, `internal`, `unavailable`, `queue_unavailable`). More codes may be added. Request bodies are capped at **32 KiB** (`413 payload_too_large`).
+**Errors** always look like `{ "error": "wrong case number or recovery PIN", "code": "unauthorized" }`. `error` is a sentence that is fine to show; `code` is a fixed word for programs (`bad_request`, `invalid_json`, `invalid_body`, `invalid_path`, `unsupported_media_type`, `payload_too_large`, `unauthorized`, `invalid_token`, `insufficient_scope`, `not_found`, `conflict`, `unprocessable`, `rate_limited`, `case_locked`, `internal`, `unavailable`, `queue_unavailable`). More codes may be added. Request bodies are capped at **32 KiB** (`413 payload_too_large`).
 
 **Rate limits** are per IP address (per /64 network for IPv6), in tiers that count separately:
 
@@ -138,7 +151,8 @@ Hashes are compared by **Hamming distance** (how many of the 256 bits differ). U
 |---|---|---|---|
 | `standard` | `/api/hashes…`, `/api/demo/upload-check`, `/api/openapi.json` | 10 | 1 every 0.5 s |
 | `case_open` | `POST /api/cases` | 5 | 1 every 60 s |
-| `case_access` | `/api/cases/{case_number}/…` (recovery PIN) | 10 | 1 every 6 s |
+| `case_access` | `/api/cases/me/…` (case session) | 10 | 1 every 6 s |
+| `auth` | `POST /api/auth/case-session` (sign-in) | 5 | 1 every 12 s (5 a minute) |
 
 Every `/api/*` answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full again). Past the limit the answer is `429` with `Retry-After` (seconds) and `code: "rate_limited"`. Browsers on allowed origins can read these headers.
 
@@ -215,14 +229,15 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 | `TRUST_PROXY` | API | `true` behind a hosting proxy, so rate limits use the visitor's real IP |
 | `CASE_TTL_HOURS` | API | Expires and unblocks sandbox (demo) cases after this many hours (24 on the public demo) |
 | `AUDIT_IP_KEY` | API | Key for the audit log's HMAC of visitors' IPs. Empty = no IP information recorded |
+| `JWT_CASE_KEY` | API | **Required.** 64 random hex characters (32 bytes) that sign case session tokens. The API refuses to start without a valid one. Changing it ends every open session |
 | `PLATFORM_URL` | API | Mock platform address, for the website's upload check |
 | `UNSEEN_API_URL`, `INTERNAL_TOKEN` | mock platform (+ API for the token) | Lets the platform reload its blocklist from the API after a restart |
 
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (68 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (107 tests)
+cargo test                       # unit tests + tests that need no database (81 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (132 tests)
 cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ) and the demo timeline (15 tests)
 ```
 
@@ -231,8 +246,8 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
-| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, IPv6 /64 grouping, error codes. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route |
-| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; submit, withdraw and double-withdraw; wrong PIN looks like an unknown case; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC |
+| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes |
+| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC |
 | `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
 Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
