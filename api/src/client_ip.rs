@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::request::Parts,
+    http::{Extensions, HeaderMap, request::Parts},
 };
 
 use crate::AppState;
@@ -26,26 +26,33 @@ impl FromRequestParts<AppState> for ClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let header = |name: &str| {
-            parts
-                .headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        };
-        let connected = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip());
-        let ip = if state.web.behind_proxy {
-            header("x-forwarded-for")
-                .or_else(|| header("x-real-ip"))
-                .or(connected)
-        } else {
-            connected
-        };
-        Ok(ClientIp(ip))
+        Ok(ClientIp(resolve(
+            &parts.headers,
+            &parts.extensions,
+            state.web.behind_proxy,
+        )))
+    }
+}
+
+/// Where a request came from. Shared by the audit log and the rate limiter, so both
+/// agree on who the visitor is.
+pub fn resolve(headers: &HeaderMap, extensions: &Extensions, behind_proxy: bool) -> Option<IpAddr> {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    };
+    let connected = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if behind_proxy {
+        header("x-forwarded-for")
+            .or_else(|| header("x-real-ip"))
+            .or(connected)
+    } else {
+        connected
     }
 }
 

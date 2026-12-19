@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
 };
 use chrono::{DateTime, Utc};
@@ -13,11 +13,13 @@ use sha2::{Digest, Sha256};
 use unseen_common::delivery_log::{DeliveryLogEntry, Stage};
 use unseen_common::hash::{DEFAULT_MAX_DISTANCE, MAX_DISTANCE, normalize_hash};
 use unseen_common::job::{Event, Job};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::cases::{self, CaseStatus};
 use crate::client_ip::ClientIp;
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
+use crate::extract::{Json as Body, Path};
 use crate::{AppState, audit, queue_platform_event};
 
 /// How many matches a search returns at most.
@@ -25,23 +27,45 @@ const SEARCH_LIMIT: i64 = 10;
 
 // ---------- GET /health ----------
 
+#[derive(Serialize, ToSchema)]
+#[schema(example = json!({ "status": "ok", "database": "ok", "redis": "ok" }))]
+pub struct Health {
+    status: &'static str,
+    database: &'static str,
+    redis: &'static str,
+}
+
 /// "Are you alive?" Also checks the database and Redis answer.
-pub async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "service",
+    responses(
+        (status = 200, description = "The server, database and Redis are up", body = Health),
+        (status = 500, description = "The database is not answering", body = ErrorBody),
+        (status = 503, description = "Redis is not answering", body = ErrorBody),
+    )
+)]
+pub async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError> {
     sqlx::query("SELECT 1").execute(&state.pool).await?;
     state.queue.ping().await?;
-    Ok(Json(
-        json!({ "status": "ok", "database": "ok", "redis": "ok" }),
-    ))
+    Ok(Json(Health {
+        status: "ok",
+        database: "ok",
+        redis: "ok",
+    }))
 }
 
 // ---------- POST /api/hashes ----------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct SubmitHash {
+    /// A 256-bit perceptual hash as 64 hex characters (any case).
+    #[schema(example = "f8f8f0cee0f4a84f06370a32038f67f0b36e2ed596623e1d33e6339c4e9c9b22")]
     hash: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct Submitted {
     case_id: Uuid,
     /// Shown once. The user needs it to withdraw the case later.
@@ -54,10 +78,21 @@ pub struct Submitted {
 ///
 /// Sandbox cases skip review on purpose: they only ever reach sandbox platforms and
 /// expire after `CASE_TTL_HOURS`. Real reports go through `POST /api/cases`.
+#[utoipa::path(
+    post,
+    path = "/api/hashes",
+    tag = "sandbox",
+    request_body = SubmitHash,
+    responses(
+        (status = 201, description = "Saved. The secret key is shown only this once", body = Submitted),
+        (status = 400, description = "Not a 64-character hex hash", body = ErrorBody),
+        (status = 503, description = "The platform notification could not be queued; nothing was saved", body = ErrorBody),
+    )
+)]
 pub async fn submit_hash(
     State(state): State<AppState>,
     ip: ClientIp,
-    Json(body): Json<SubmitHash>,
+    Body(body): Body<SubmitHash>,
 ) -> Result<(StatusCode, Json<Submitted>), ApiError> {
     let hash = normalize_hash(&body.hash).map_err(ApiError::BadRequest)?;
 
@@ -117,20 +152,24 @@ pub async fn submit_hash(
 
 // ---------- POST /api/hashes/search ----------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct SearchQuery {
+    /// A 256-bit perceptual hash as 64 hex characters.
+    #[schema(example = "f8f8f0cee0f4a84f06370a32038f67f0b36e2ed596623e1d33e6339c4e9c9b22")]
     hash: String,
-    /// Optional. How many bits may differ and still count as a match.
+    /// How many of the 256 bits may differ and still count as a match (0 to 128, default 31).
+    #[schema(minimum = 0, maximum = 128, example = 31)]
     max_distance: Option<i32>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct Match {
     case_id: Uuid,
+    /// Hamming distance: how many bits differ.
     distance: i32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct SearchResult {
     matched: bool,
     max_distance: i32,
@@ -140,9 +179,19 @@ pub struct SearchResult {
 /// "Have we seen this?" Finds sandbox (demo) hashes that are the same or almost the same.
 /// Intake cases are never searched here: that would tell anyone who has a picture
 /// whether it was reported.
+#[utoipa::path(
+    post,
+    path = "/api/hashes/search",
+    tag = "sandbox",
+    request_body = SearchQuery,
+    responses(
+        (status = 200, description = "The closest sandbox cases (at most 10), nearest first", body = SearchResult),
+        (status = 400, description = "Bad hash or max_distance", body = ErrorBody),
+    )
+)]
 pub async fn search_hash(
     State(state): State<AppState>,
-    Json(body): Json<SearchQuery>,
+    Body(body): Body<SearchQuery>,
 ) -> Result<Json<SearchResult>, ApiError> {
     let hash = normalize_hash(&body.hash).map_err(ApiError::BadRequest)?;
     let max_distance = body.max_distance.unwrap_or(DEFAULT_MAX_DISTANCE);
@@ -186,6 +235,19 @@ pub async fn search_hash(
 
 /// Withdraw a sandbox case and queue a `hash.removed` webhook.
 /// Needs the secret key in the `x-secret-key` header. The case is kept, marked `withdrawn`.
+#[utoipa::path(
+    delete,
+    path = "/api/hashes/{case_id}",
+    tag = "sandbox",
+    params(("case_id" = Uuid, Path, description = "The case ID returned when the hash was saved")),
+    security(("secret_key" = [])),
+    responses(
+        (status = 204, description = "Withdrawn; a `hash.removed` webhook is queued"),
+        (status = 400, description = "Missing `x-secret-key` header or malformed case ID", body = ErrorBody),
+        (status = 404, description = "No such active case, or wrong secret key (same answer)", body = ErrorBody),
+        (status = 503, description = "The platform notification could not be queued; nothing changed", body = ErrorBody),
+    )
+)]
 pub async fn withdraw_hash(
     State(state): State<AppState>,
     Path(case_id): Path<Uuid>,
@@ -236,14 +298,33 @@ pub async fn withdraw_hash(
 /// What happened to this case's webhooks so far: queued, each try, delivered.
 /// Case IDs are random UUIDs and the history holds no fingerprint or key,
 /// so knowing the case ID is enough to read it. Kept for 24 hours.
+#[utoipa::path(
+    get,
+    path = "/api/hashes/{case_id}/deliveries",
+    tag = "sandbox",
+    params(("case_id" = Uuid, Path, description = "The sandbox case ID")),
+    responses(
+        (status = 200, description = "Oldest first; empty for an unknown case", body = Deliveries),
+        (status = 400, description = "Malformed case ID", body = ErrorBody),
+        (status = 503, description = "Redis is not answering", body = ErrorBody),
+    )
+)]
 pub async fn deliveries(
     State(state): State<AppState>,
     Path(case_id): Path<Uuid>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<Deliveries>, ApiError> {
     let deliveries = state.queue.delivery_log(case_id).await?;
-    Ok(Json(
-        json!({ "case_id": case_id, "deliveries": deliveries }),
-    ))
+    Ok(Json(Deliveries {
+        case_id,
+        deliveries,
+    }))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Deliveries {
+    case_id: Uuid,
+    #[schema(value_type = Vec<crate::openapi::DeliveryEntry>)]
+    deliveries: Vec<DeliveryLogEntry>,
 }
 
 // ---------- POST /api/demo/upload-check ----------
@@ -251,18 +332,38 @@ pub async fn deliveries(
 /// Most fingerprints one demo request may check.
 const UPLOAD_CHECK_LIMIT: usize = 10;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 pub struct UploadCheck {
+    /// 1 to 10 hashes, 64 hex characters each.
+    #[schema(min_items = 1, max_items = 10)]
     hashes: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UploadCheckResults {
+    /// One per hash sent, in the same order, as the platform answered.
+    #[schema(value_type = Vec<crate::openapi::UploadVerdict>)]
+    results: Vec<Value>,
 }
 
 /// "If someone uploaded pictures with these fingerprints to the platform, would they be blocked?"
 /// Each is passed on to the mock platform's `/uploads/check`; only fingerprints are sent.
 /// Several at once, so the demo's six copies count as one request against the rate limit.
+#[utoipa::path(
+    post,
+    path = "/api/demo/upload-check",
+    tag = "sandbox",
+    request_body = UploadCheck,
+    responses(
+        (status = 200, description = "The mock platform's verdict for each hash", body = UploadCheckResults),
+        (status = 400, description = "No hashes, more than 10, or a bad hash", body = ErrorBody),
+        (status = 503, description = "The demo platform is not connected or not answering", body = ErrorBody),
+    )
+)]
 pub async fn demo_upload_check(
     State(state): State<AppState>,
-    Json(body): Json<UploadCheck>,
-) -> Result<Json<Value>, ApiError> {
+    Body(body): Body<UploadCheck>,
+) -> Result<Json<UploadCheckResults>, ApiError> {
     if body.hashes.is_empty() || body.hashes.len() > UPLOAD_CHECK_LIMIT {
         return Err(ApiError::BadRequest(format!(
             "send between 1 and {UPLOAD_CHECK_LIMIT} hashes"
@@ -299,7 +400,7 @@ pub async fn demo_upload_check(
             .map_err(unavailable)?;
         results.push(answer);
     }
-    Ok(Json(json!({ "results": results })))
+    Ok(Json(UploadCheckResults { results }))
 }
 
 // ---------- GET /internal/active-hashes ----------

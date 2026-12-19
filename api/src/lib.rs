@@ -8,21 +8,24 @@ pub mod audit;
 pub mod cases;
 pub mod client_ip;
 pub mod error;
+pub mod extract;
 pub mod intake;
+pub mod limits;
+pub mod openapi;
 pub mod routes;
 
 use std::time::Duration;
 
 use axum::{
     Router,
-    http::{HeaderName, HeaderValue, Method, header},
+    extract::DefaultBodyLimit,
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware,
+    response::Response,
     routing::{delete, get, post},
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
-use tower_governor::{
-    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
-};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
@@ -34,7 +37,12 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::cases::{CaseStatus, Transitioned};
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorCode, error_response};
+use crate::limits::RateLimits;
+
+/// The largest request body the API reads: 32 KiB. A case with ten fingerprints and an
+/// attestation is about 1 KiB, so this leaves plenty of room and stops memory abuse.
+pub const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// Everything a request handler needs: the database, the job queue, and the demo links.
 #[derive(Clone)]
@@ -137,8 +145,15 @@ impl DemoLinks {
     }
 }
 
-/// Build the whole app (routes, rate limiting, logging, CORS).
+/// Build the whole app (routes, rate limiting, body size cap, logging, CORS).
 pub fn app(state: AppState) -> Router {
+    // Per-IP rate limits, in tiers chosen by route (see `limits.rs`).
+    let limits = RateLimits::new(state.web.behind_proxy);
+    {
+        let limits = limits.clone();
+        spawn_every_minute(move || limits.forget_idle());
+    }
+
     let api = Router::new()
         .route("/hashes", post(routes::submit_hash))
         .route("/hashes/search", post(routes::search_hash))
@@ -148,31 +163,10 @@ pub fn app(state: AppState) -> Router {
         .route("/cases", post(intake::create_case))
         .route("/cases/{case_number}/status", get(intake::case_status))
         .route("/cases/{case_number}/submit", post(intake::submit_case))
-        .route("/cases/{case_number}/withdraw", post(intake::withdraw_case));
-
-    // Rate limiting per IP address: a burst of up to 10 requests,
-    // then one more allowed every 500 ms. Extra requests get HTTP 429.
-    // The two branches differ only in where the visitor's IP comes from.
-    let api = if state.web.behind_proxy {
-        let conf = GovernorConfigBuilder::default()
-            .key_extractor(SmartIpKeyExtractor)
-            .per_millisecond(500)
-            .burst_size(10)
-            .finish()
-            .expect("valid rate limit config");
-        let limiter = conf.limiter().clone();
-        spawn_every_minute(move || limiter.retain_recent());
-        api.layer(GovernorLayer::new(conf))
-    } else {
-        let conf = GovernorConfigBuilder::default()
-            .per_millisecond(500)
-            .burst_size(10)
-            .finish()
-            .expect("valid rate limit config");
-        let limiter = conf.limiter().clone();
-        spawn_every_minute(move || limiter.retain_recent());
-        api.layer(GovernorLayer::new(conf))
-    };
+        .route("/cases/{case_number}/withdraw", post(intake::withdraw_case))
+        .route("/openapi.json", get(openapi::openapi_json))
+        // `route_layer`: only matched routes are counted, and the route is known.
+        .route_layer(middleware::from_fn_with_state(limits, limits::enforce));
 
     // Only the listed websites may call the API from a browser.
     let cors = CorsLayer::new()
@@ -183,15 +177,24 @@ pub fn app(state: AppState) -> Router {
             HeaderName::from_static("x-secret-key"),
             HeaderName::from_static(intake::PIN_HEADER),
         ])
+        // So the website can read Retry-After and the X-RateLimit-* headers.
+        .expose_headers(limits::EXPOSED_HEADERS)
         .max_age(Duration::from_secs(3600));
 
     Router::new()
         .route("/health", get(routes::health))
         .route("/internal/active-hashes", get(routes::active_hashes))
         .nest("/api", api)
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(TraceLayer::new_for_http()) // logs every request
         .layer(cors)
         .with_state(state)
+}
+
+/// Unknown paths get the usual JSON error too.
+async fn not_found() -> Response {
+    error_response(StatusCode::NOT_FOUND, ErrorCode::NotFound, "not found")
 }
 
 /// Clean old entries out of the rate limiter's memory once a minute.
