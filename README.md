@@ -111,6 +111,7 @@ The four Rust folders are one Cargo **workspace**, so `cargo build` / `cargo tes
 | `GET` | `/api/cases/{case_number}/status` | The case's status. Needs header `x-recovery-pin` |
 | `POST` | `/api/cases/{case_number}/submit` | `submitted → pending_review`. Needs `x-recovery-pin` |
 | `POST` | `/api/cases/{case_number}/withdraw` | Withdraws from any non-final state; platforms are told only if it was approved. Needs `x-recovery-pin` |
+| `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of all of the above. A copy is kept in [docs/openapi.json](docs/openapi.json) |
 
 The attestation (version `2026-12-v1`):
 
@@ -127,7 +128,19 @@ The attestation (version `2026-12-v1`):
 
 `is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` may be `null` (not sure); `shared_without_consent: false` means threatened but not yet shared. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. A wrong PIN and an unknown case number get the same `404`.
 
-Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted. `/api/*` is rate limited per IP (burst of 10, then 2 per second) and returns `429` when exceeded.
+Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted.
+
+**Errors** always look like `{ "error": "case not found or wrong recovery PIN", "code": "not_found" }`. `error` is a sentence that is fine to show; `code` is a fixed word for programs (`bad_request`, `invalid_json`, `invalid_body`, `invalid_path`, `unsupported_media_type`, `payload_too_large`, `not_found`, `conflict`, `unprocessable`, `rate_limited`, `internal`, `unavailable`, `queue_unavailable`). More codes may be added. Request bodies are capped at **32 KiB** (`413 payload_too_large`).
+
+**Rate limits** are per IP address (per /64 network for IPv6), in tiers that count separately:
+
+| Tier | Routes | Burst | Then |
+|---|---|---|---|
+| `standard` | `/api/hashes…`, `/api/demo/upload-check`, `/api/openapi.json` | 10 | 1 every 0.5 s |
+| `case_open` | `POST /api/cases` | 5 | 1 every 60 s |
+| `case_access` | `/api/cases/{case_number}/…` (recovery PIN) | 10 | 1 every 6 s |
+
+Every `/api/*` answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full again). Past the limit the answer is `429` with `Retry-After` (seconds) and `code: "rate_limited"`. Browsers on allowed origins can read these headers.
 
 ## Mock platform (port 9000)
 
@@ -208,8 +221,8 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (56 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (90 tests)
+cargo test                       # unit tests + tests that need no database (68 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (107 tests)
 cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ) and the demo timeline (15 tests)
 ```
 
@@ -218,11 +231,17 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, simulated 500 changes nothing, upload checks by distance |
-| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row |
+| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, IPv6 /64 grouping, error codes. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route |
 | `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; submit, withdraw and double-withdraw; wrong PIN looks like an unknown case; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC |
-| `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock |
+| `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
 Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
+
+After changing an endpoint, refresh the committed OpenAPI copy (the `openapi_snapshot_is_up_to_date` test fails until you do):
+
+```powershell
+$env:UPDATE_OPENAPI = "1"; cargo test -p unseen-api openapi; Remove-Item Env:UPDATE_OPENAPI
+```
 
 ## Known limits (fine for a demo)
 
@@ -239,6 +258,7 @@ The demo is live, see [Live demo](#live-demo).
 - [x] Week 3: React page with in-browser hashing
 - [x] Week 4: Deployed on Railway and Cloudflare Pages, CI, docs
 - [x] Phase 2, milestone 1: case lifecycle, sandbox/intake split, attestation, append-only audit log
+- [x] Phase 2, milestone 2: rate limit tiers with `Retry-After` / `X-RateLimit-*`, 32 KiB body cap, error `code`s, OpenAPI 3.1
 
 Demo only: not connected to real platforms, test images only.
 
