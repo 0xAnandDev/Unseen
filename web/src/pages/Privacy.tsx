@@ -1,0 +1,137 @@
+import { Link } from "react-router";
+import { Reveal } from "../components/Reveal";
+import { usePageMeta } from "../meta";
+
+const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
+
+export default function Privacy() {
+  usePageMeta(
+    "Privacy policy · Unseen",
+    "Unseen never receives images or personal details. Plain-English explanation of what is stored, for how long and why.",
+  );
+  return (
+    <>
+      <header className="page-head">
+        <div className="container">
+          <Reveal>
+            <div className="eyebrow">Privacy policy</div>
+            <h1 className="display" style={{ maxWidth: "16ch" }}>
+              Zero images. Zero personal details.
+            </h1>
+            <p className="lede">
+              This is a plain-English description of what Unseen does with data, written from what the code actually
+              does. Last updated 20 December 2026.
+            </p>
+          </Reveal>
+        </div>
+      </header>
+
+      <section className="section" style={{ paddingTop: 72 }}>
+        <div className="container">
+          <Reveal className="prose">
+            <div className="summary-card">
+              <div>
+                <strong>0</strong>
+                <span>images received or stored</span>
+              </div>
+              <div>
+                <strong>0</strong>
+                <span>names, emails or phone numbers asked for</span>
+              </div>
+              <div>
+                <strong>0</strong>
+                <span>IP addresses written to the database</span>
+              </div>
+            </div>
+
+            <h2>The short version</h2>
+            <p>
+              Your browser turns a picture into a fingerprint (a 256-bit PDQ perceptual hash, written as 64 characters).
+              Only that fingerprint is sent to our server. The picture itself never leaves your device, and we have no
+              way to receive it even if we wanted to: there is no upload endpoint.
+            </p>
+            <p>
+              Unseen is a portfolio demo. It is not connected to any real social network, and it should only be used
+              with test images.
+            </p>
+
+            <h2>What we never receive</h2>
+            <ul>
+              <li>Images, thumbnails or any pixels of them</li>
+              <li>Your name, email address, phone number or any account details (there are no accounts)</li>
+              <li>Your IP address in readable form</li>
+            </ul>
+
+            <h2>What we store, and why</h2>
+            <ul>
+              <li>
+                <strong>The fingerprint</strong>, so that platforms can match uploads against it.
+              </li>
+              <li>
+                <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.
+              </li>
+              <li>
+                <strong>A one-way hash of your secret key</strong> (SHA-256) for sandbox cases, or{" "}
+                <strong>of your recovery PIN</strong> (Argon2id) for full cases. We can check a key or PIN you give us,
+                but we can never read it back or show it again.
+              </li>
+              <li>
+                <strong>A delivery log</strong> of the webhooks sent to the demo platform for each case, so you can see
+                what happened.
+              </li>
+              <li>
+                <strong>An audit log</strong> of actions on cases. It is append-only and each entry is chained to the
+                one before it with SHA-256, so any edit or deletion is detectable. Where it records who made a request,
+                it stores a keyed hash (HMAC) of the IP address, never the address itself. That lets abuse be spotted
+                without being able to tell who you are.
+              </li>
+            </ul>
+
+            <h2>How long we keep it</h2>
+            <p>
+              Sandbox cases created through the demo on this site expire automatically (the public demo is set to 24
+              hours), and the platform is told to stop blocking them. You can also withdraw a case at any time with its
+              case ID and secret key. A withdrawn or expired case stops matching straight away; its record, including
+              the fingerprint, stays in the database marked as withdrawn or expired, because there is no automatic
+              purge yet. Audit log entries are kept because they are evidence that the system behaved correctly; they
+              contain no fingerprints and no personal details.
+            </p>
+
+            <h2>Who we share it with</h2>
+            <p>
+              Fingerprints of sandbox cases are sent only to the demo platform that runs alongside this site, over
+              signed webhooks. Nothing is sold or shared with anyone else, and the site has no analytics or advertising
+              trackers. Fonts are served from this site, not from a third party.
+            </p>
+            <p>
+              Like any website, our hosting providers (Cloudflare for this site, Railway for the API) may keep standard
+              short-lived request logs for security and reliability. We don't add to them.
+            </p>
+
+            <h2>Rate limits</h2>
+            <p>
+              To stop abuse, the API counts requests per IP address in memory and refuses bursts. Those counters are
+              never written to disk and disappear within seconds.
+            </p>
+
+            <h2>If you need help</h2>
+            <p>
+              If an intimate image of you has been shared without your consent, you are not alone and it is not your
+              fault. In India, call the National Cyber Crime Helpline on <a className="text-link" href="tel:1930">1930</a>{" "}
+              or report at <a className="text-link" href="https://cybercrime.gov.in" {...ext}>cybercrime.gov.in</a>.
+              Anywhere, <a className="text-link" href="https://stopncii.org" {...ext}>StopNCII.org</a> can help stop an
+              image being shared on participating platforms.
+            </p>
+
+            <h2>Questions</h2>
+            <p>
+              The full technical details are in the <Link className="text-link" to="/docs">API reference</Link> and the
+              project's source code, which is MIT licensed and public on{" "}
+              <a className="text-link" href="https://github.com/0xAnandDev/Unseen" {...ext}>GitHub</a>.
+            </p>
+          </Reveal>
+        </div>
+      </section>
+    </>
+  );
+}
