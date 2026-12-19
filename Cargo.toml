@@ -12,9 +12,12 @@ unseen-common = { path = "common" }
 mock-platform = { path = "mock-platform" }
 
 argon2 = "0.6"
-axum = "0.8"
+axum = { version = "0.8", features = ["macros"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 dotenvy = "0.15.7"
+# Per-IP rate limiting (the same engine tower_governor uses), driven by our own middleware
+# so every tier can send Retry-After and X-RateLimit-* headers and a JSON error.
+governor = "0.10"
 hex = "0.4.3"
 hmac = "0.12"
 http-body-util = "0.1"
@@ -30,7 +33,8 @@ thiserror = "2.0.21"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
-tower_governor = "0.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.2", features = ["v4", "serde"] }
+# Builds the OpenAPI 3.1 description of the API from the handlers and types themselves.
+utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono", "preserve_order", "preserve_path_order"] }

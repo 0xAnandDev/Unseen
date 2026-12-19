@@ -46,7 +46,10 @@ impl CaseKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+/// Where a case is in its lifecycle. Only `approved` cases are sent to platforms.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type, utoipa::ToSchema,
+)]
 #[sqlx(type_name = "case_status", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 pub enum CaseStatus {

@@ -7,18 +7,20 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use unseen_common::hash::normalize_hash;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::cases::{self, CaseStatus, credentials};
 use crate::client_ip::ClientIp;
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
+use crate::extract::{Json as Body, Path};
 use crate::{AppState, audit, queue_platform_event};
 
 /// Header carrying the recovery PIN.
@@ -34,8 +36,12 @@ pub const MAX_HASHES_PER_CASE: usize = 10;
 /// Same answer for every way a lookup can fail, so case numbers can't be probed.
 const NOT_FOUND: &str = "case not found or wrong recovery PIN";
 
-#[derive(Debug, Deserialize)]
+/// What the person confirms when opening a case. `is_depicted_or_authorized`,
+/// `content_is_intimate` and `good_faith` must be `true`.
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct Attestation {
+    /// The wording the person was shown. Currently only `2026-12-v1`.
+    #[schema(example = "2026-12-v1")]
     pub version: String,
     /// I am the person shown, or authorised to act for them.
     pub is_depicted_or_authorized: bool,
@@ -48,25 +54,30 @@ pub struct Attestation {
     pub good_faith: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, ToSchema)]
 pub struct NewCase {
     pub attestation: Attestation,
+    /// 1 to 10 hashes, 64 hex characters each. Duplicates are stored once.
+    #[schema(min_items = 1, max_items = 10)]
     pub hashes: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct CreatedCase {
     pub case_id: Uuid,
+    #[schema(example = "UNS-7K4Q-9M2X-ZP3D")]
     pub case_number: String,
     /// Shown once. Needed for everything the person does with the case later.
+    #[schema(example = "8F3K-Q2MZ-7TND-W1XA")]
     pub recovery_pin: String,
     pub status: CaseStatus,
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
 pub struct CaseView {
     pub case_id: Uuid,
+    #[schema(example = "UNS-7K4Q-9M2X-ZP3D")]
     pub case_number: String,
     pub status: CaseStatus,
     pub status_changed_at: DateTime<Utc>,
@@ -76,10 +87,21 @@ pub struct CaseView {
 // ---------- POST /api/cases ----------
 
 /// Open an intake case. Stores the attestation and fingerprints, queues nothing.
+#[utoipa::path(
+    post,
+    path = "/api/cases",
+    tag = "cases",
+    request_body = NewCase,
+    responses(
+        (status = 201, description = "Opened as `submitted`. The case number and recovery PIN are shown only this once", body = CreatedCase),
+        (status = 400, description = "No hashes, more than 10, or a bad hash", body = ErrorBody),
+        (status = 422, description = "Unknown attestation version, a required confirmation is false, or the body has the wrong shape", body = ErrorBody),
+    )
+)]
 pub async fn create_case(
     State(state): State<AppState>,
     ip: ClientIp,
-    Json(body): Json<NewCase>,
+    Body(body): Body<NewCase>,
 ) -> Result<(StatusCode, Json<CreatedCase>), ApiError> {
     let a = &body.attestation;
     if !ATTESTATION_VERSIONS.contains(&a.version.as_str()) {
@@ -198,6 +220,19 @@ pub async fn create_case(
 
 // ---------- GET /api/cases/{case_number}/status ----------
 
+/// The case's current status.
+#[utoipa::path(
+    get,
+    path = "/api/cases/{case_number}/status",
+    tag = "cases",
+    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`; any case, dashes optional")),
+    security(("recovery_pin" = [])),
+    responses(
+        (status = 200, description = "The case", body = CaseView),
+        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
+        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+    )
+)]
 pub async fn case_status(
     State(state): State<AppState>,
     Path(case_number): Path<String>,
@@ -210,6 +245,20 @@ pub async fn case_status(
 // ---------- POST /api/cases/{case_number}/submit ----------
 
 /// Send the case for review: `submitted -> pending_review`.
+#[utoipa::path(
+    post,
+    path = "/api/cases/{case_number}/submit",
+    tag = "cases",
+    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`")),
+    security(("recovery_pin" = [])),
+    responses(
+        (status = 200, description = "Now `pending_review`", body = CaseView),
+        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
+        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+        (status = 409, description = "The case is not `submitted`", body = ErrorBody),
+        (status = 422, description = "The case has no attestation or no fingerprint", body = ErrorBody),
+    )
+)]
 pub async fn submit_case(
     State(state): State<AppState>,
     Path(case_number): Path<String>,
@@ -249,6 +298,20 @@ pub async fn submit_case(
 
 /// Withdraw the case from any state that isn't final. If it was approved,
 /// platforms are told to unblock its fingerprints.
+#[utoipa::path(
+    post,
+    path = "/api/cases/{case_number}/withdraw",
+    tag = "cases",
+    params(("case_number" = String, Path, description = "e.g. `UNS-7K4Q-9M2X-ZP3D`")),
+    security(("recovery_pin" = [])),
+    responses(
+        (status = 200, description = "Now `withdrawn`", body = CaseView),
+        (status = 400, description = "Missing `x-recovery-pin` header", body = ErrorBody),
+        (status = 404, description = "Unknown case number or wrong PIN (same answer)", body = ErrorBody),
+        (status = 409, description = "The case is already final", body = ErrorBody),
+        (status = 503, description = "The platform notification could not be queued; nothing changed", body = ErrorBody),
+    )
+)]
 pub async fn withdraw_case(
     State(state): State<AppState>,
     Path(case_number): Path<String>,

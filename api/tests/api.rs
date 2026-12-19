@@ -478,3 +478,138 @@ async fn old_cases_expire_and_are_unblocked() {
     assert_eq!(status, "expired", "the case is kept, marked expired");
     queue.clear().await.unwrap();
 }
+
+// ---------- Milestone 2: rate limit headers, body cap, error codes, OpenAPI ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn answers_carry_rate_limit_headers_and_429_says_when_to_retry() {
+    let (app, _) = setup().await;
+    let search = || {
+        let mut req = post("/api/hashes/search", json!({ "hash": random_hash() }));
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([198, 51, 100, 7], 5555))));
+        req
+    };
+    let first = app.clone().oneshot(search()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["x-ratelimit-limit"], "10");
+    assert_eq!(first.headers()["x-ratelimit-remaining"], "9");
+    assert!(first.headers().contains_key("x-ratelimit-reset"));
+
+    let mut last = first;
+    for _ in 0..10 {
+        last = app.clone().oneshot(search()).await.unwrap();
+    }
+    assert_eq!(last.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(last.headers()["retry-after"], "1");
+    assert_eq!(last.headers()["x-ratelimit-remaining"], "0");
+    let body: Value =
+        serde_json::from_slice(&last.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["code"], "rate_limited");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn bodies_over_32_kib_are_refused_with_413() {
+    let (app, queue) = setup().await;
+    // Valid JSON, just too big: a hash plus 40 KiB of padding.
+    let big = json!({ "hash": random_hash(), "padding": "x".repeat(40 * 1024) });
+    let (status, body) = call(&app, post("/api/hashes", big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["code"], "payload_too_large");
+    assert!(body["error"].as_str().unwrap().contains("32 KiB"));
+    assert_eq!(
+        queue.sizes().await.unwrap(),
+        QueueSizes {
+            pending: 0,
+            retry: 0,
+            dead: 0
+        }
+    );
+
+    // Just under the cap is still read (and then refused for its content, not its size).
+    let fits = json!({ "hash": "nope", "padding": "x".repeat(30 * 1024) });
+    let (status, body) = call(&app, post("/api/hashes", fits)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "bad_request");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn every_error_has_a_code_next_to_the_message() {
+    let (app, _) = setup().await;
+    let raw = |content_type: &str, body: &str| {
+        Request::post("/api/hashes")
+            .header("content-type", content_type)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let cases = [
+        (raw("application/json", "{not json"), 400, "invalid_json"),
+        (
+            raw("application/json", r#"{"hsh":"x"}"#),
+            422,
+            "invalid_body",
+        ),
+        (
+            raw("text/plain", r#"{"hash":"x"}"#),
+            415,
+            "unsupported_media_type",
+        ),
+        (
+            post("/api/hashes", json!({ "hash": "zz" })),
+            400,
+            "bad_request",
+        ),
+        (withdraw("not-a-uuid", "k"), 400, "invalid_path"),
+        (withdraw(&Uuid::new_v4().to_string(), "k"), 404, "not_found"),
+        (get("/api/no-such-thing"), 404, "not_found"),
+    ];
+    for (req, status, code) in cases {
+        let (got, body) = call(&app, req).await;
+        assert_eq!(got.as_u16(), status, "{body}");
+        assert_eq!(body["code"], code, "{body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn the_openapi_document_is_served_and_matches_docs() {
+    let (app, _) = setup().await;
+    let (status, served) = call(&app, get("/api/openapi.json")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(served["openapi"], "3.1.0");
+    let generated: Value = serde_json::from_str(&unseen_api::openapi::spec_json()).unwrap();
+    assert_eq!(served, generated);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn browsers_may_read_the_rate_limit_headers() {
+    let web = WebSettings {
+        allowed_origins: vec!["https://unseen.example".parse().unwrap()],
+        behind_proxy: false,
+    };
+    let (state, _) = state_with(DemoLinks::default(), web).await;
+    let app = app(state);
+    let mut req = post("/api/hashes/search", json!({ "hash": random_hash() }));
+    req.headers_mut()
+        .insert("origin", "https://unseen.example".parse().unwrap());
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
+    let res = app.oneshot(req).await.unwrap();
+    let exposed = res.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    for name in [
+        "retry-after",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    ] {
+        assert!(exposed.contains(name), "{name} not in {exposed}");
+    }
+}

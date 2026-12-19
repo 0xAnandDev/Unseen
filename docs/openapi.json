@@ -1,0 +1,1208 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Unseen API",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "summary": "\"Are you alive?\" Also checks the database and Redis answer.",
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "The server, database and Redis are up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The database is not answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Redis is not answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/hashes": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "Save a fingerprint as a sandbox (demo) case and queue a `hash.added` webhook for\nthe demo platform. Returns a case ID plus a secret key.",
+        "description": "Sandbox cases skip review on purpose: they only ever reach sandbox platforms and\nexpire after `CASE_TTL_HOURS`. Real reports go through `POST /api/cases`.",
+        "operationId": "submit_hash",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitHash"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Saved. The secret key is shown only this once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Submitted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a 64-character hex hash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "The platform notification could not be queued; nothing was saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/hashes/search": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "\"Have we seen this?\" Finds sandbox (demo) hashes that are the same or almost the same.\nIntake cases are never searched here: that would tell anyone who has a picture\nwhether it was reported.",
+        "operationId": "search_hash",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The closest sandbox cases (at most 10), nearest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad hash or max_distance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/hashes/{case_id}": {
+      "delete": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "Withdraw a sandbox case and queue a `hash.removed` webhook.\nNeeds the secret key in the `x-secret-key` header. The case is kept, marked `withdrawn`.",
+        "operationId": "withdraw_hash",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "description": "The case ID returned when the hash was saved",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Withdrawn; a `hash.removed` webhook is queued"
+          },
+          "400": {
+            "description": "Missing `x-secret-key` header or malformed case ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such active case, or wrong secret key (same answer)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "The platform notification could not be queued; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "secret_key": []
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/hashes/{case_id}/deliveries": {
+      "get": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "What happened to this case's webhooks so far: queued, each try, delivered.\nCase IDs are random UUIDs and the history holds no fingerprint or key,\nso knowing the case ID is enough to read it. Kept for 24 hours.",
+        "operationId": "deliveries",
+        "parameters": [
+          {
+            "name": "case_id",
+            "in": "path",
+            "description": "The sandbox case ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Oldest first; empty for an unknown case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deliveries"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed case ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "Redis is not answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/demo/upload-check": {
+      "post": {
+        "tags": [
+          "sandbox"
+        ],
+        "summary": "\"If someone uploaded pictures with these fingerprints to the platform, would they be blocked?\"\nEach is passed on to the mock platform's `/uploads/check`; only fingerprints are sent.\nSeveral at once, so the demo's six copies count as one request against the rate limit.",
+        "operationId": "demo_upload_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadCheck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The mock platform's verdict for each hash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadCheckResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No hashes, more than 10, or a bad hash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "The demo platform is not connected or not answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/cases": {
+      "post": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Open an intake case. Stores the attestation and fingerprints, queues nothing.",
+        "operationId": "create_case",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCase"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Opened as `submitted`. The case number and recovery PIN are shown only this once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreatedCase"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No hashes, more than 10, or a bad hash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "Unknown attestation version, a required confirmation is false, or the body has the wrong shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 5,
+          "name": "case_open",
+          "replenish_every_ms": 60000
+        }
+      }
+    },
+    "/api/cases/{case_number}/status": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The case's current status.",
+        "operationId": "case_status",
+        "parameters": [
+          {
+            "name": "case_number",
+            "in": "path",
+            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`; any case, dashes optional",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing `x-recovery-pin` header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown case number or wrong PIN (same answer)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "recovery_pin": []
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/{case_number}/submit": {
+      "post": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Send the case for review: `submitted -> pending_review`.",
+        "operationId": "submit_case",
+        "parameters": [
+          {
+            "name": "case_number",
+            "in": "path",
+            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Now `pending_review`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing `x-recovery-pin` header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown case number or wrong PIN (same answer)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The case is not `submitted`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The case has no attestation or no fingerprint",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "recovery_pin": []
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/{case_number}/withdraw": {
+      "post": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Withdraw the case from any state that isn't final. If it was approved,\nplatforms are told to unblock its fingerprints.",
+        "operationId": "withdraw_case",
+        "parameters": [
+          {
+            "name": "case_number",
+            "in": "path",
+            "description": "e.g. `UNS-7K4Q-9M2X-ZP3D`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Now `withdrawn`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaseView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing `x-recovery-pin` header",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown case number or wrong PIN (same answer)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The case is already final",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "The platform notification could not be queued; nothing changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "recovery_pin": []
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "tags": [
+          "service"
+        ],
+        "summary": "This document.",
+        "operationId": "openapi_json",
+        "responses": {
+          "200": {
+            "description": "The OpenAPI 3.1 description of this API",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Attestation": {
+        "type": "object",
+        "description": "What the person confirms when opening a case. `is_depicted_or_authorized`,\n`content_is_intimate` and `good_faith` must be `true`.",
+        "required": [
+          "version",
+          "is_depicted_or_authorized",
+          "content_is_intimate",
+          "shared_without_consent",
+          "good_faith"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "The wording the person was shown. Currently only `2026-12-v1`.",
+            "example": "2026-12-v1"
+          },
+          "is_depicted_or_authorized": {
+            "type": "boolean",
+            "description": "I am the person shown, or authorised to act for them."
+          },
+          "is_over_18_when_taken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`None` = not sure."
+          },
+          "content_is_intimate": {
+            "type": "boolean"
+          },
+          "shared_without_consent": {
+            "type": "boolean",
+            "description": "`false` = threatened, not (yet) shared."
+          },
+          "good_faith": {
+            "type": "boolean",
+            "description": "I am reporting in good faith and the information is true."
+          }
+        }
+      },
+      "CaseStatus": {
+        "type": "string",
+        "description": "Where a case is in its lifecycle. Only `approved` cases are sent to platforms.",
+        "enum": [
+          "submitted",
+          "pending_review",
+          "approved",
+          "rejected",
+          "withdrawn",
+          "expired"
+        ]
+      },
+      "CaseView": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "case_number",
+          "status",
+          "status_changed_at",
+          "created_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "status_changed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "CreatedCase": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "case_number",
+          "recovery_pin",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "recovery_pin": {
+            "type": "string",
+            "description": "Shown once. Needed for everything the person does with the case later.",
+            "example": "8F3K-Q2MZ-7TND-W1XA"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Deliveries": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "deliveries"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "deliveries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryEntry"
+            }
+          }
+        }
+      },
+      "DeliveryEntry": {
+        "type": "object",
+        "description": "One entry of a case's webhook history (mirrors `unseen_common::delivery_log::DeliveryLogEntry`).",
+        "required": [
+          "event",
+          "stage",
+          "attempt",
+          "at"
+        ],
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/WebhookEvent"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/DeliveryStage"
+          },
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Which try this was (0 for `queued`).",
+            "minimum": 0
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why it failed, for `retrying` and `failed`."
+          },
+          "retry_in_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `retrying`: how long until the next try.",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "DeliveryStage": {
+        "type": "string",
+        "enum": [
+          "queued",
+          "delivered",
+          "retrying",
+          "failed"
+        ]
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "The body of every error answer.",
+        "required": [
+          "error",
+          "code"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong, in words that are fine to show to the user."
+          },
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "The same, as a fixed word for programs."
+          }
+        },
+        "example": {
+          "code": "not_found",
+          "error": "case not found or wrong recovery PIN"
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "Machine-readable error codes. More may be added; unknown ones should be handled by status.",
+        "enum": [
+          "bad_request",
+          "invalid_json",
+          "invalid_body",
+          "invalid_path",
+          "unsupported_media_type",
+          "payload_too_large",
+          "not_found",
+          "conflict",
+          "unprocessable",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "queue_unavailable"
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status",
+          "database",
+          "redis"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "redis": {
+            "type": "string"
+          }
+        },
+        "example": {
+          "database": "ok",
+          "redis": "ok",
+          "status": "ok"
+        }
+      },
+      "Match": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "distance"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "distance": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hamming distance: how many bits differ."
+          }
+        }
+      },
+      "NewCase": {
+        "type": "object",
+        "required": [
+          "attestation",
+          "hashes"
+        ],
+        "properties": {
+          "attestation": {
+            "$ref": "#/components/schemas/Attestation"
+          },
+          "hashes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "1 to 10 hashes, 64 hex characters each. Duplicates are stored once.",
+            "maxItems": 10,
+            "minItems": 1
+          }
+        }
+      },
+      "SearchQuery": {
+        "type": "object",
+        "required": [
+          "hash"
+        ],
+        "properties": {
+          "hash": {
+            "type": "string",
+            "description": "A 256-bit perceptual hash as 64 hex characters.",
+            "example": "f8f8f0cee0f4a84f06370a32038f67f0b36e2ed596623e1d33e6339c4e9c9b22"
+          },
+          "max_distance": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many of the 256 bits may differ and still count as a match (0 to 128, default 31).",
+            "example": 31,
+            "maximum": 128,
+            "minimum": 0
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "required": [
+          "matched",
+          "max_distance",
+          "matches"
+        ],
+        "properties": {
+          "matched": {
+            "type": "boolean"
+          },
+          "max_distance": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Match"
+            }
+          }
+        }
+      },
+      "SubmitHash": {
+        "type": "object",
+        "required": [
+          "hash"
+        ],
+        "properties": {
+          "hash": {
+            "type": "string",
+            "description": "A 256-bit perceptual hash as 64 hex characters (any case).",
+            "example": "f8f8f0cee0f4a84f06370a32038f67f0b36e2ed596623e1d33e6339c4e9c9b22"
+          }
+        }
+      },
+      "Submitted": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "secret_key",
+          "created_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "secret_key": {
+            "type": "string",
+            "description": "Shown once. The user needs it to withdraw the case later."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "UploadCheck": {
+        "type": "object",
+        "required": [
+          "hashes"
+        ],
+        "properties": {
+          "hashes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "1 to 10 hashes, 64 hex characters each.",
+            "maxItems": 10,
+            "minItems": 1
+          }
+        }
+      },
+      "UploadCheckResults": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadVerdict"
+            },
+            "description": "One per hash sent, in the same order, as the platform answered."
+          }
+        }
+      },
+      "UploadVerdict": {
+        "type": "object",
+        "description": "The mock platform's answer for one fingerprint.",
+        "required": [
+          "blocked",
+          "max_distance"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "boolean",
+            "description": "Would the upload be blocked?"
+          },
+          "case_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The closest blocked case, if one is within `max_distance`."
+          },
+          "distance": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_distance": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "WebhookEvent": {
+        "type": "string",
+        "enum": [
+          "hash.added",
+          "hash.removed"
+        ]
+      }
+    },
+    "responses": {
+      "PayloadTooLarge": {
+        "description": "The body is larger than 32 KiB (`code`: `payload_too_large`)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "Too many requests from this address for this tier (`code`: `rate_limited`)",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds until a request will be allowed"
+          },
+          "X-RateLimit-Limit": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Requests allowed at once in this tier"
+          },
+          "X-RateLimit-Remaining": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Always 0 here"
+          },
+          "X-RateLimit-Reset": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds until the bucket is full again"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "recovery_pin": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-recovery-pin",
+        "description": "The case's recovery PIN, returned once by `POST /api/cases`"
+      },
+      "secret_key": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-secret-key",
+        "description": "The sandbox case's secret key, returned once by `POST /api/hashes`"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "sandbox",
+      "description": "The public demo: approved at once, only sent to sandbox platforms, expires after a day"
+    },
+    {
+      "name": "cases",
+      "description": "Real reports: wait for review before any platform hears of them. Needs the case number and recovery PIN"
+    },
+    {
+      "name": "service",
+      "description": "Health and this document"
+    }
+  ]
+}
