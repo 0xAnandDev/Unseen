@@ -1,3 +1,4 @@
+import { NetworkOnly } from "../components/OfflineState";
 import { Reveal } from "../components/Reveal";
 import { Dashboard } from "../case/Dashboard";
 import { PinCard } from "../case/PinCard";
@@ -28,7 +29,7 @@ export default function Case() {
               <PinCard />
             </div>
           )}
-          {session ? <Dashboard session={session} /> : <SignIn />}
+          <NetworkOnly>{session ? <Dashboard session={session} /> : <SignIn />}</NetworkOnly>
         </div>
       </section>
     </>

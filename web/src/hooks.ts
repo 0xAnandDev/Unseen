@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { checkHealth } from "./lib/api";
 
 /** True while the browser says it has a network connection. */
@@ -17,8 +17,8 @@ export function useOnline(): boolean {
   return online;
 }
 
-/** Asks GET /health every 10 seconds. null = not checked yet. */
-export function useApiHealth(): boolean | null {
+/** Asks GET /health every 10 seconds, or now with `recheck`. null = not checked yet. */
+export function useApiHealth(): { apiUp: boolean | null; recheck: () => Promise<boolean> } {
   const [ok, setOk] = useState<boolean | null>(null);
   useEffect(() => {
     let alive = true;
@@ -30,7 +30,12 @@ export function useApiHealth(): boolean | null {
       clearInterval(timer);
     };
   }, []);
-  return ok;
+  const recheck = useCallback(async () => {
+    const up = await checkHealth();
+    setOk(up);
+    return up;
+  }, []);
+  return { apiUp: ok, recheck };
 }
 
 /** Makes a temporary in-memory URL so an <img> can show a local file. Freed when the file changes. */

@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { OfflineState } from "../components/OfflineState";
+import { useHealth } from "../health";
 import { CodeBlock } from "../docs/CodeBlock";
 import { Inline, Prose } from "../docs/Prose";
 import { SchemaTable, TypeRef } from "../docs/SchemaTable";
@@ -23,7 +25,7 @@ import { usePageMeta } from "../meta";
 
 const SPEC_URL = `${BASE}/api/openapi.json`;
 
-type State = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; spec: Spec };
+type State = { kind: "loading" } | { kind: "unreachable" } | { kind: "error"; message: string } | { kind: "ready"; spec: Spec };
 
 export default function Docs() {
   usePageMeta("API reference · Unseen", "Interactive reference for the Unseen API, generated from its live OpenAPI document.");
@@ -35,6 +37,8 @@ export default function Docs() {
     setState({ kind: "loading" });
     fetch(SPEC_URL, { cache: "no-store" })
       .then(async (res) => {
+        // A 5xx without JSON comes from a proxy in front of an API that is down.
+        if (res.status >= 500 && !res.headers.get("content-type")?.includes("json")) throw new TypeError();
         if (!res.ok) throw new Error(`The API answered HTTP ${res.status}.`);
         const spec = (await res.json()) as Spec;
         if (!spec?.paths) throw new Error("That isn't an OpenAPI document.");
@@ -42,18 +46,22 @@ export default function Docs() {
       })
       .catch((e: unknown) => {
         if (!alive) return;
-        const message =
-          e instanceof TypeError
-            ? "Can't reach the API. Is it running? (run: cargo run -p unseen-api)"
-            : e instanceof Error
-              ? e.message
-              : "Could not load the API description.";
-        setState({ kind: "error", message });
+        // fetch() throws a TypeError when no answer arrives.
+        if (e instanceof TypeError) setState({ kind: "unreachable" });
+        else setState({ kind: "error", message: e instanceof Error ? e.message : "Could not load the API description." });
       });
     return () => {
       alive = false;
     };
   }, [attempt]);
+
+  // Load by itself when the connection comes back.
+  const { online, apiUp } = useHealth();
+  const unreachable = useRef(false);
+  unreachable.current = state.kind === "unreachable";
+  useEffect(() => {
+    if (online && apiUp && unreachable.current) setAttempt((n) => n + 1);
+  }, [online, apiUp]);
 
   // Jump to #anchor once the spec has rendered (a deep link arrives before the content).
   useEffect(() => {
@@ -86,6 +94,11 @@ export default function Docs() {
 
       <div className="container">
         {state.kind === "loading" && <p className="docs-state">Loading the live API description…</p>}
+        {state.kind === "unreachable" && (
+          <OfflineState onRetry={() => setAttempt((n) => n + 1)}>
+            This page is built from the live API, so it needs a connection.
+          </OfflineState>
+        )}
         {state.kind === "error" && (
           <div className="docs-state">
             <p className="error" style={{ marginTop: 0 }}>

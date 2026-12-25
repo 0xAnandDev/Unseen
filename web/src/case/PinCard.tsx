@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { recoveryKeyText } from "../lib/caseInfo";
 import { CopyButton } from "../sandbox/CopyButton";
 import { useCaseSession } from "./CaseSession";
 
@@ -13,6 +14,18 @@ export function PinCard({ children }: { children?: ReactNode }) {
   }, [oneTimePin]);
   if (!oneTimePin) return null;
   const { kind, caseNumber, pin } = oneTimePin;
+
+  // Made in the browser from what's on screen; nothing is requested from the server.
+  function download() {
+    const text = recoveryKeyText(caseNumber, pin, `${window.location.origin}/case`);
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "unseen-recovery-key.txt";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <section className="case pin-card" aria-labelledby="pin-card-title">
       <h3 id="pin-card-title" ref={title} tabIndex={-1}>
@@ -34,7 +47,15 @@ export function PinCard({ children }: { children?: ReactNode }) {
         <code>{pin}</code>
         <CopyButton text={pin} label="Copy PIN" />
       </div>
-      <p className="note">Write them down or keep them in a password manager that only you can open.</p>
+      <div className="row pin-card-actions">
+        <button type="button" className="btn" onClick={download}>
+          Download recovery key (.txt)
+        </button>
+      </div>
+      <p className="note">
+        Anyone with these two can open your case. Keep the file or a note somewhere only you can reach, and don't leave
+        it on a shared device.
+      </p>
       <div className="row pin-card-actions">
         {children}
         <button type="button" className="btn" onClick={() => setOneTimePin(null)}>
