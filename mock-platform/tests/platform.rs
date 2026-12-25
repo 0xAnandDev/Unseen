@@ -207,6 +207,35 @@ async fn removed_webhook_unblocks() {
 }
 
 #[tokio::test]
+async fn every_fingerprint_of_a_case_is_blocked_and_all_are_unblocked_together() {
+    let app = platform(0.0);
+    let case_id = Uuid::new_v4();
+    for hash in [HASH, FAR] {
+        send(
+            &app,
+            signed(&Job::new(Event::HashAdded, case_id, hash), SECRET, now()),
+        )
+        .await;
+    }
+    assert_eq!(check(&app, HASH).await["blocked"], true);
+    assert_eq!(check(&app, FAR).await["blocked"], true);
+    assert_eq!(
+        get(&app, "/blocklist").await.as_array().unwrap().len(),
+        2,
+        "the second one doesn't replace the first"
+    );
+
+    for hash in [HASH, FAR] {
+        send(
+            &app,
+            signed(&Job::new(Event::HashRemoved, case_id, hash), SECRET, now()),
+        )
+        .await;
+    }
+    assert_eq!(get(&app, "/blocklist").await, json!([]));
+}
+
+#[tokio::test]
 async fn late_added_after_removed_is_ignored() {
     // Retries can deliver events out of order. A withdrawn case must stay unblocked.
     let app = platform(0.0);

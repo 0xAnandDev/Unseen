@@ -70,6 +70,14 @@ impl Actor {
             ip_hmac,
         }
     }
+
+    pub fn reviewer(reviewer_id: &str, ip_hmac: Option<String>) -> Self {
+        Actor {
+            kind: ActorType::Reviewer,
+            id: Some(reviewer_id.to_string()),
+            ip_hmac,
+        }
+    }
 }
 
 /// HMAC-SHA256 of an IP address with the server's `AUDIT_IP_KEY`, as hex.

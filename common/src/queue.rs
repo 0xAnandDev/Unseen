@@ -7,6 +7,7 @@
 //! - `unseen:log:<case_id>` a short history of each case's deliveries (see `delivery_log`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use redis::{AsyncCommands, aio::ConnectionManager};
@@ -20,6 +21,8 @@ use crate::job::Job;
 pub enum QueueError {
     #[error("redis error: {0}")]
     Redis(#[from] redis::RedisError),
+    #[error("redis did not answer within {0:?}")]
+    TimedOut(Duration),
     #[error("job is not valid JSON: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -83,12 +86,35 @@ impl Queue {
         Ok(())
     }
 
+    /// Like [`ping`](Self::ping), but give up after `limit` instead of waiting through every
+    /// reconnection try (about 15 seconds).
+    pub async fn ping_within(&self, limit: Duration) -> Result<(), QueueError> {
+        tokio::time::timeout(limit, self.ping())
+            .await
+            .map_err(|_| QueueError::TimedOut(limit))?
+    }
+
     /// Add a new job to the back of the line.
     pub async fn push(&self, job: &Job) -> Result<(), QueueError> {
         let mut c = self.conn.clone();
         let _: () = c
             .lpush(&self.keys.pending, serde_json::to_string(job)?)
             .await?;
+        Ok(())
+    }
+
+    /// Add several jobs to the back of the line, in order, with one Redis command: either
+    /// all of them are queued or none is.
+    pub async fn push_all(&self, jobs: &[Job]) -> Result<(), QueueError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let texts = jobs
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut c = self.conn.clone();
+        let _: () = c.lpush(&self.keys.pending, texts).await?;
         Ok(())
     }
 
@@ -238,6 +264,20 @@ mod tests {
         assert_eq!(q.pop().await.unwrap(), Some(a));
         assert_eq!(q.pop().await.unwrap(), Some(b));
         assert_eq!(q.pop().await.unwrap(), None);
+        q.clear().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
+    async fn jobs_pushed_together_keep_their_order() {
+        let q = fresh_queue().await;
+        q.push_all(&[]).await.unwrap();
+        assert_eq!(q.sizes().await.unwrap().pending, 0);
+        let jobs = ["a", "b", "c"].map(|h| Job::new(Event::HashAdded, Uuid::new_v4(), h));
+        q.push_all(&jobs).await.unwrap();
+        for job in jobs {
+            assert_eq!(q.pop().await.unwrap(), Some(job));
+        }
         q.clear().await.unwrap();
     }
 

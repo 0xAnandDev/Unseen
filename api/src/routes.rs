@@ -348,6 +348,8 @@ pub struct UploadCheckResults {
 
 /// "If someone uploaded pictures with these fingerprints to the platform, would they be blocked?"
 /// Each is passed on to the mock platform's `/uploads/check`; only fingerprints are sent.
+/// A match with a real (intake) case is answered as not blocked: this endpoint is public, and
+/// would otherwise tell anyone who has a picture whether it was reported.
 /// Several at once, so the demo's six copies count as one request against the rate limit.
 #[utoipa::path(
     post,
@@ -386,7 +388,7 @@ pub async fn demo_upload_check(
     };
     let mut results = Vec::with_capacity(hashes.len());
     for hash in hashes {
-        let answer: Value = state
+        let mut answer: Value = state
             .demo
             .http
             .post(format!("{base}/uploads/check"))
@@ -398,6 +400,7 @@ pub async fn demo_upload_check(
             .json()
             .await
             .map_err(unavailable)?;
+        hide_intake_match(&state, &mut answer).await?;
         results.push(answer);
     }
     Ok(Json(UploadCheckResults { results }))
@@ -448,6 +451,27 @@ pub async fn active_hashes(
 }
 
 // ---------- small helpers ----------
+
+/// Turn a verdict that points at an intake case into "not blocked".
+async fn hide_intake_match(state: &AppState, answer: &mut Value) -> Result<(), ApiError> {
+    let Some(case_id) = answer["case_id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+    else {
+        return Ok(());
+    };
+    let intake: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM cases WHERE id = $1 AND kind = 'intake')")
+            .bind(case_id)
+            .fetch_one(&state.pool)
+            .await?;
+    if intake {
+        answer["blocked"] = json!(false);
+        answer["case_id"] = Value::Null;
+        answer["distance"] = Value::Null;
+    }
+    Ok(())
+}
 
 /// Start a case's delivery history with "queued". Only for display, so a failure is just logged.
 async fn note_queued(state: &AppState, case_id: Uuid, event: Event) {

@@ -38,6 +38,22 @@ pub fn key_from_hex(name: &str, input: &str) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
+/// Refuse the same value for two secrets: each should only protect one thing. Case and
+/// surrounding spaces don't count, and empty ones are left to whoever reads them. The
+/// message names the variables, never the value.
+pub fn check_distinct(secrets: &[(&str, String)]) -> Result<(), String> {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    for (i, (name, value)) in secrets.iter().enumerate() {
+        if value.trim().is_empty() {
+            continue;
+        }
+        if let Some((earlier, _)) = secrets[..i].iter().find(|(_, v)| same(v, value)) {
+            return Err(format!("{name} must not be the same as {earlier}"));
+        }
+    }
+    Ok(())
+}
+
 /// The key that encrypts complaints (`COMPLAINT_ENC_KEY`, 64 hex characters).
 #[derive(Clone)]
 pub struct ComplaintKey(Aes256Gcm);
@@ -212,6 +228,23 @@ mod tests {
         assert_eq!(
             key.open(case, &changed),
             Err(CryptoError::UnknownKeyVersion(2))
+        );
+    }
+
+    #[test]
+    fn two_secrets_may_not_share_a_value() {
+        let list = |a: &str, b: &str, c: &str| {
+            check_distinct(&[("A", a.into()), ("B", b.into()), ("C", c.into())])
+        };
+        assert_eq!(list("ab", "cd", "ef"), Ok(()));
+        assert_eq!(
+            list("", "", "ef"),
+            Ok(()),
+            "missing ones are reported elsewhere"
+        );
+        assert_eq!(
+            list("ab", "cd", " AB\n"),
+            Err("C must not be the same as A".into())
         );
     }
 

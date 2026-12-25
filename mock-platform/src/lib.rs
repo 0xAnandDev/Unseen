@@ -60,7 +60,8 @@ pub struct Stats {
 
 #[derive(Default)]
 struct Store {
-    blocklist: HashMap<Uuid, BlockedEntry>,
+    /// By case and fingerprint: one case may hold several.
+    blocklist: HashMap<(Uuid, String), BlockedEntry>,
     /// Cases that were withdrawn. If a delayed "added" webhook for one of them
     /// arrives later (retries can reorder things), we ignore it.
     withdrawn: HashSet<Uuid>,
@@ -87,12 +88,11 @@ impl Handle {
         let mut store = self.0.store.lock().unwrap();
         let mut added = 0;
         for entry in entries {
-            if store.withdrawn.contains(&entry.case_id)
-                || store.blocklist.contains_key(&entry.case_id)
-            {
+            let key = (entry.case_id, entry.hash.clone());
+            if store.withdrawn.contains(&entry.case_id) || store.blocklist.contains_key(&key) {
                 continue;
             }
-            store.blocklist.insert(entry.case_id, entry);
+            store.blocklist.insert(key, entry);
             added += 1;
         }
         added
@@ -222,7 +222,7 @@ async fn receive_webhook(State(state): State<Shared>, headers: HeaderMap, body: 
                 tracing::info!(case_id = %payload.case_id, "late 'added' for a withdrawn case, ignored");
             } else {
                 store.blocklist.insert(
-                    payload.case_id,
+                    (payload.case_id, payload.hash.clone()),
                     BlockedEntry {
                         case_id: payload.case_id,
                         hash: payload.hash,
@@ -233,7 +233,10 @@ async fn receive_webhook(State(state): State<Shared>, headers: HeaderMap, body: 
             }
         }
         Event::HashRemoved => {
-            store.blocklist.remove(&payload.case_id);
+            // A case is withdrawn as a whole, so the first of its webhooks clears all of it.
+            store
+                .blocklist
+                .retain(|(case_id, _), _| *case_id != payload.case_id);
             store.withdrawn.insert(payload.case_id);
             tracing::info!(case_id = %payload.case_id, "fingerprint unblocked");
         }

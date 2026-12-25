@@ -29,7 +29,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -69,10 +69,6 @@ impl CaseJwtKey {
         let mut key = [0u8; 32];
         rand::rng().fill_bytes(&mut key);
         CaseJwtKey(key)
-    }
-
-    fn mac(&self) -> Hmac<Sha256> {
-        Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a 32-byte key")
     }
 }
 
@@ -157,13 +153,22 @@ pub fn issue(key: &CaseJwtKey, case_id: Uuid, pin_version: i64, now: i64) -> Iss
 /// The compact JWT for `claims`. [`issue`] is the normal way in; this is public so
 /// tests can make tokens with other scopes or times.
 pub fn sign(key: &CaseJwtKey, claims: &Claims) -> String {
+    sign_jwt(&key.0, claims)
+}
+
+fn mac(key: &[u8; 32]) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a 32-byte key")
+}
+
+/// A compact HS256 JWT. Shared by case and reviewer sessions, which differ in key and claims.
+pub(crate) fn sign_jwt(key: &[u8; 32], claims: &impl Serialize) -> String {
     let payload = serde_json::to_vec(claims).expect("claims serialize");
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(HEADER_JSON),
         URL_SAFE_NO_PAD.encode(payload)
     );
-    let mut mac = key.mac();
+    let mut mac = mac(key);
     mac.update(signing_input.as_bytes());
     let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{signing_input}.{signature}")
@@ -181,6 +186,28 @@ struct Header {
 /// Check a token's form, algorithm, signature, audience and lifetime at `now`
 /// (Unix seconds). Does not look at the database: [`CaseSession`] does that.
 pub fn verify(key: &CaseJwtKey, token: &str, now: i64) -> Result<Claims, TokenError> {
+    let claims: Claims = open_jwt(&key.0, token)?;
+    if claims.aud != AUDIENCE {
+        return Err(TokenError::Audience);
+    }
+    check_lifetime(claims.iat, claims.exp, now)?;
+    Ok(claims)
+}
+
+/// Not expired, and not issued in the future.
+pub(crate) fn check_lifetime(iat: i64, exp: i64, now: i64) -> Result<(), TokenError> {
+    if now >= exp {
+        return Err(TokenError::Expired);
+    }
+    if iat > now + CLOCK_SKEW_SECS {
+        return Err(TokenError::NotYetValid);
+    }
+    Ok(())
+}
+
+/// Check a token's form, algorithm and signature, and read its claims. The caller still
+/// has to check the audience and [`check_lifetime`].
+pub(crate) fn open_jwt<T: DeserializeOwned>(key: &[u8; 32], token: &str) -> Result<T, TokenError> {
     if token.len() > MAX_TOKEN_LEN {
         return Err(TokenError::Malformed);
     }
@@ -207,7 +234,7 @@ pub fn verify(key: &CaseJwtKey, token: &str, now: i64) -> Result<Claims, TokenEr
     let signature = URL_SAFE_NO_PAD
         .decode(signature_b64)
         .map_err(|_| TokenError::Malformed)?;
-    let mut mac = key.mac();
+    let mut mac = mac(key);
     mac.update(header_b64.as_bytes());
     mac.update(b".");
     mac.update(payload_b64.as_bytes());
@@ -215,21 +242,11 @@ pub fn verify(key: &CaseJwtKey, token: &str, now: i64) -> Result<Claims, TokenEr
     mac.verify_slice(&signature)
         .map_err(|_| TokenError::Signature)?;
 
-    let claims: Claims = URL_SAFE_NO_PAD
+    URL_SAFE_NO_PAD
         .decode(payload_b64)
         .ok()
         .and_then(|p| serde_json::from_slice(&p).ok())
-        .ok_or(TokenError::Malformed)?;
-    if claims.aud != AUDIENCE {
-        return Err(TokenError::Audience);
-    }
-    if now >= claims.exp {
-        return Err(TokenError::Expired);
-    }
-    if claims.iat > now + CLOCK_SKEW_SECS {
-        return Err(TokenError::NotYetValid);
-    }
-    Ok(claims)
+        .ok_or(TokenError::Malformed)
 }
 
 /// A signed-in case, from `Authorization: Bearer <token>`.
@@ -262,7 +279,7 @@ impl CaseSession {
 }
 
 /// The token from an `Authorization: Bearer ...` header (scheme in any case).
-fn bearer_token(parts: &Parts) -> Option<&str> {
+pub(crate) fn bearer_token(parts: &Parts) -> Option<&str> {
     let value = parts.headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.trim().split_once(' ')?;
     scheme
@@ -329,7 +346,7 @@ mod tests {
         let input = format!("{}.{}", b64(header), b64(&claims.to_string()));
         let sig = match key {
             Some(k) => {
-                let mut mac = k.mac();
+                let mut mac = mac(&k.0);
                 mac.update(input.as_bytes());
                 URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
             }

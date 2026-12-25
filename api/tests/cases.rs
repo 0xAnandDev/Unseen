@@ -609,7 +609,7 @@ async fn withdrawing_an_approved_case_unblocks_every_hash() {
     let tok = token(&router, &number, &pin).await;
     call(&router, with_token("POST", "/api/cases/me/submit", &tok)).await;
 
-    // No review endpoint until Milestone 5: approve the way it will, through `transition`.
+    // Approve through `transition`; the review endpoint is tested in `tests/review.rs`.
     let reviewer = Actor {
         kind: ActorType::Reviewer,
         id: Some("test-reviewer".into()),
