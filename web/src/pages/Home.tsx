@@ -80,8 +80,9 @@ const FAQ = [
     q: "How do I withdraw a case?",
     a: (
       <p>
-        When you protect a photo you get a case ID and a secret key, shown once. Enter both in the Withdraw tab. The
-        case stops matching and partner platforms are told to stop blocking it.
+        If you filed a case, sign in on the <Link className="text-link" to="/case">Check a case</Link> page with your
+        case number and recovery PIN. For a photo you protected in the sandbox, enter its case ID and secret key in the
+        Withdraw tab. The case stops matching and partner platforms are told to stop blocking it.
       </p>
     ),
   },

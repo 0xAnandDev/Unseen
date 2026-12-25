@@ -1,11 +1,14 @@
 import { MotionConfig } from "motion/react";
 import { useEffect } from "react";
 import { BrowserRouter, Outlet, Route, Routes, useLocation } from "react-router";
+import { CaseSessionProvider } from "./case/CaseSession";
 import { Footer } from "./components/Footer";
 import { Nav } from "./components/Nav";
 import { HealthProvider } from "./health";
+import Case from "./pages/Case";
 import Docs from "./pages/Docs";
 import Home from "./pages/Home";
+import Intake from "./pages/Intake";
 import NotFound from "./pages/NotFound";
 import Privacy from "./pages/Privacy";
 
@@ -44,16 +47,20 @@ export default function App() {
   return (
     <HealthProvider>
       <MotionConfig reducedMotion="user">
-        <BrowserRouter>
-          <Routes>
-            <Route element={<Layout />}>
-              <Route index element={<Home />} />
-              <Route path="docs" element={<Docs />} />
-              <Route path="privacy" element={<Privacy />} />
-              <Route path="*" element={<NotFound />} />
-            </Route>
-          </Routes>
-        </BrowserRouter>
+        <CaseSessionProvider>
+          <BrowserRouter>
+            <Routes>
+              <Route element={<Layout />}>
+                <Route index element={<Home />} />
+                <Route path="intake" element={<Intake />} />
+                <Route path="case" element={<Case />} />
+                <Route path="docs" element={<Docs />} />
+                <Route path="privacy" element={<Privacy />} />
+                <Route path="*" element={<NotFound />} />
+              </Route>
+            </Routes>
+          </BrowserRouter>
+        </CaseSessionProvider>
       </MotionConfig>
     </HealthProvider>
   );

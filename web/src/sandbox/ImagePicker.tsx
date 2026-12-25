@@ -1,24 +1,32 @@
 import { useId, useState, type DragEvent } from "react";
 
-interface Props {
+type Props = {
   label: string;
   hint?: string;
   previewUrl: string | null;
   busy?: boolean;
-  onPick: (file: File) => void;
   compact?: boolean;
-}
+} & (
+  | { multiple?: false; onPick: (file: File) => void }
+  | { /** Take several files at once. */ multiple: true; onPick: (files: File[]) => void }
+);
 
 /** A drop zone that also works as a normal "choose file" button. The file is only read locally. */
-export function ImagePicker({ label, hint, previewUrl, busy, onPick, compact }: Props) {
+export function ImagePicker(props: Props) {
+  const { label, hint, previewUrl, busy, compact } = props;
   const id = useId();
   const [dragging, setDragging] = useState(false);
+
+  const picked = (list: FileList | null) => {
+    if (!list?.length) return;
+    if (props.multiple) props.onPick([...list]);
+    else props.onPick(list[0]);
+  };
 
   const onDrop = (e: DragEvent<HTMLLabelElement>) => {
     e.preventDefault();
     setDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file) onPick(file);
+    picked(e.dataTransfer.files);
   };
 
   return (
@@ -37,9 +45,9 @@ export function ImagePicker({ label, hint, previewUrl, busy, onPick, compact }: 
         id={id}
         type="file"
         accept="image/*"
+        multiple={props.multiple}
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) onPick(file);
+          picked(e.target.files);
           e.target.value = ""; // so picking the same file again still works
         }}
       />

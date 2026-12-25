@@ -20,7 +20,7 @@ export default function Privacy() {
             </h1>
             <p className="lede">
               This is a plain-English description of what Unseen does with data, written from what the code actually
-              does. Last updated 20 December 2026.
+              does. Last updated 25 December 2026.
             </p>
           </Reveal>
         </div>
@@ -68,6 +68,11 @@ export default function Privacy() {
                 <strong>The fingerprint</strong>, so that platforms can match uploads against it.
               </li>
               <li>
+                <strong>Your answers on the intake form</strong>, if you file a case: the statements you confirm, whether
+                the images were shared, and whether the person was 18 or older. They show that the report was made in
+                good faith.
+              </li>
+              <li>
                 <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.
               </li>
               <li>
@@ -87,11 +92,19 @@ export default function Privacy() {
               </li>
             </ul>
 
+            <h2>When you sign in to a case</h2>
+            <p>
+              Signing in with your case number and recovery PIN gives your browser a pass that lasts 15 minutes. It is
+              kept only in the memory of the open tab, never in cookies or browser storage, so reloading or closing the
+              tab signs you out.
+            </p>
+
             <h2>How long we keep it</h2>
             <p>
               Sandbox cases created through the demo on this site expire automatically (the public demo is set to 24
               hours), and the platform is told to stop blocking them. You can also withdraw a case at any time with its
-              case ID and secret key. A withdrawn or expired case stops matching straight away; its record, including
+              case ID and secret key. Cases you file yourself don't expire on their own; you can withdraw one with its
+              case number and recovery PIN. A withdrawn or expired case stops matching straight away; its record, including
               the fingerprint, stays in the database marked as withdrawn or expired, because there is no automatic
               purge yet. Audit log entries are kept because they are evidence that the system behaved correctly; they
               contain no fingerprints and no personal details.
