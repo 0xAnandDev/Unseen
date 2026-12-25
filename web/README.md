@@ -28,11 +28,11 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # checks the hashing maths and the demo timeline (15 tests)
+npm test         # hashing maths, demo timeline and the /docs OpenAPI reader (20 tests)
 npm run build    # makes the production site in web\dist
 ```
 
-If the page says **API not reachable**, Terminal 1 isn't running or stopped
+If the sandbox says **API not reachable**, Terminal 1 isn't running or stopped
 with an error.
 
 ## What to try
@@ -49,6 +49,19 @@ with an error.
    pill turns to "Offline: hashing still works". Use **Compare two photos**:
    both fingerprints and their distance are still worked out.
 
+## Pages
+
+| Route | What it is |
+|---|---|
+| `/` | Landing page with the live sandbox (fingerprint and protect, see it work, withdraw, compare offline) |
+| `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
+| `/privacy` | The zero-image, zero-PII policy in plain English |
+| anything else | Not-found page |
+
+On Cloudflare Pages there is deliberately **no top-level `404.html`**: without
+one, Pages serves `index.html` for unknown paths (SPA mode) and the app shows
+its own not-found page. `nginx.conf` does the same for Docker.
+
 ## How the files fit together
 
 | File | What it does |
@@ -56,10 +69,19 @@ with an error.
 | `src/lib/pdq.ts` | The hash itself: greyscale, blur, shrink to 64 x 64, DCT, 256 bits. Pure maths, no network. |
 | `src/lib/hashImage.ts` | Reads the picked file into pixels with an invisible canvas, then calls `pdq.ts`. |
 | `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints (and the case ID and key to withdraw). |
-| `src/App.tsx` | The page: pick, fingerprint, check/protect, withdraw, compare. |
-| `src/components/DemoPanel.tsx` | The **See it work** panel: protect a photo, watch the webhook, check edited copies. |
+| `src/App.tsx` | Router shell: nav, footer and the four routes. |
+| `src/pages/` | `Home`, `Docs`, `Privacy`, `NotFound`. |
+| `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
+| `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
+| `src/components/` | Logo, nav, footer, accordion, tabs, hero backdrop, reveal animation. |
+| `src/styles/tokens.css` | Colour, type and spacing tokens (monochrome: `#FFFFFF`, `#F5F5F4`, `#141414`). |
 | `src/lib/pdq.test.ts` | Tests, including one that the hash equals Meta's reference PDQ code exactly. |
 | `vite.config.ts` | Dev server on port 5173 that forwards `/api` and `/health` to the API. |
+
+Fonts (Plus Jakarta Sans) are bundled from `@fontsource-variable`, not loaded
+from Google, so the page looks the same offline and no visitor IP goes to a
+third party. Animations use `motion` and turn off under the system's
+"reduce motion" setting.
 
 ## CORS, in plain terms
 

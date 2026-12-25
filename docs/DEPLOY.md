@@ -152,7 +152,7 @@ Node 22 is picked from `web/.nvmrc`.
 
 Railway > `api` > **Variables**: set `ALLOWED_ORIGINS` to the exact Pages address, for example `https://unseen.pages.dev` (no trailing slash). Railway redeploys the API by itself.
 
-Open the website. The pills at the top should read **Online** and **API connected**.
+Open the website. The nav should show **API online**, and the pills above the sandbox should read **Online** and **API connected**.
 
 ## 5. Verify end to end
 

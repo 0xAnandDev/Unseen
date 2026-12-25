@@ -42,7 +42,7 @@ export function DemoPanel({ photo }: { photo: File | null }) {
     reset();
     try {
       const canvas = source === "photo" && photo ? await fileToCanvas(photo) : drawSamplePhoto();
-      setSourceLabel(source === "photo" ? "your photo from Step 1" : "a sample photo drawn by this page");
+      setSourceLabel(source === "photo" ? "the photo you picked" : "a sample photo drawn by this page");
       setVariants(await makeVariants(canvas));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not prepare the picture.");
@@ -131,22 +131,22 @@ export function DemoPanel({ photo }: { photo: File | null }) {
   const busy = phase === "protecting" || phase === "withdrawing" || phase === "waitBlock" || phase === "waitUnblock";
 
   return (
-    <section className="demo">
-      <div className="step">See it work</div>
-      <h2>Protect a photo, then watch the platform block it</h2>
-      <p className="note">
+    <div className="panel demo">
+      <div className="step">End to end</div>
+      <h3>Protect a photo, then watch the platform block it</h3>
+      <p className="panel-intro">
         This runs the whole system: the API saves the fingerprint, a worker sends a signed webhook to a pretend social
         network (which fails 20% of the time on purpose, so you can watch retries), and the network then checks
-        uploads against its blocklist. Only fingerprints travel. Demo data is deleted after 24 hours.
+        uploads against its blocklist. Only fingerprints travel. Demo cases expire after 24 hours.
       </p>
 
       <div className="row demo-start">
-        <button type="button" className="btn" onClick={() => load("sample")} disabled={busy}>
+        <button type="button" className="btn primary" onClick={() => load("sample")} disabled={busy}>
           Use a sample photo
         </button>
         {photo && (
           <button type="button" className="btn" onClick={() => load("photo")} disabled={busy}>
-            Use my photo from Step 1
+            Use the photo I picked
           </button>
         )}
       </div>
@@ -253,7 +253,7 @@ export function DemoPanel({ photo }: { photo: File | null }) {
         </>
       )}
       {error && <p className="error">{error}</p>}
-    </section>
+    </div>
   );
 }
 

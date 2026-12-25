@@ -7,7 +7,7 @@
  * to the API's address (and the API must allow that site in its CORS setup).
  */
 
-const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/+$/, "");
+export const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/+$/, "");
 
 export interface Submitted {
   case_id: string;
