@@ -1,5 +1,6 @@
 /**
- * Calls to the Rust API. Only the 64-character hash is ever sent.
+ * Calls to the Rust API. Photos are never sent: only 64-character hashes, the
+ * answers on the intake form, and the case number and PIN (or key) of a case.
  *
  * In development, Vite forwards /api and /health to http://localhost:8080
  * (see vite.config.ts), so the browser thinks it is talking to its own
@@ -24,11 +25,24 @@ export interface SearchResult {
 
 /** An error with a message that is fine to show to the user. */
 export class ApiError extends Error {
+  /** HTTP status, or 0 when no answer arrived. */
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** The API's fixed error word, e.g. "case_locked". "unreachable" when the API didn't answer. */
+  readonly code: string | null;
+  /** Seconds from the Retry-After header, when there is one. */
+  readonly retryAfter: number | null;
+  constructor(message: string, status: number, code: string | null = null, retryAfter: number | null = null) {
     super(message);
     this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
   }
+}
+
+/** Retry-After as whole seconds. The API always sends a number, never a date. */
+function retryAfterSeconds(res: Response): number | null {
+  const value = res.headers.get("retry-after");
+  return value !== null && /^\d+$/.test(value.trim()) ? Number(value) : null;
 }
 
 async function call<T>(path: string, init: RequestInit): Promise<T> {
@@ -39,24 +53,29 @@ async function call<T>(path: string, init: RequestInit): Promise<T> {
     throw new ApiError(
       "Can't reach the API. Is it running? (run: cargo run -p unseen-api)",
       0,
+      "unreachable",
     );
   }
   if (res.status === 204) return undefined as T;
 
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
-    if (res.status === 429) {
-      throw new ApiError("Too many requests. Wait a few seconds and try again.", 429);
+    const code =
+      body && typeof body === "object" && "code" in body && typeof body.code === "string" ? body.code : null;
+    const retryAfter = retryAfterSeconds(res);
+    if (res.status === 429 && code !== "case_locked") {
+      const wait = retryAfter === null ? "a few seconds" : retryAfter === 1 ? "1 second" : `${retryAfter} seconds`;
+      throw new ApiError(`Too many requests. Wait ${wait} and try again.`, 429, code, retryAfter);
     }
     if (res.status >= 500 && body === null) {
       // The Vite proxy answers 500 with no JSON when the API is down.
-      throw new ApiError("Can't reach the API. Is it running? (run: cargo run -p unseen-api)", res.status);
+      throw new ApiError("Can't reach the API. Is it running? (run: cargo run -p unseen-api)", res.status, "unreachable");
     }
     const message =
       body && typeof body === "object" && "error" in body && typeof body.error === "string"
         ? body.error
         : `Request failed (HTTP ${res.status})`;
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, code, retryAfter);
   }
   return body as T;
 }
@@ -118,3 +137,92 @@ export interface UploadCheck {
 /** POST /api/demo/upload-check: would the mock platform block uploads with these fingerprints? One answer per hash, in order. */
 export const checkUploads = (hashes: string[]) =>
   call<{ results: UploadCheck[] }>("/api/demo/upload-check", json({ hashes })).then((r) => r.results);
+
+// ---------- Intake cases ----------
+
+export type CaseStatus = "submitted" | "pending_review" | "approved" | "rejected" | "withdrawn" | "expired";
+
+/** The attestation wording shown on /intake. Change it together with ATTESTATION_VERSIONS in the API. */
+export const ATTESTATION_VERSION = "2026-12-v1";
+/** Most fingerprints the API takes in one case. */
+export const MAX_HASHES_PER_CASE = 10;
+
+export interface Attestation {
+  version: string;
+  is_depicted_or_authorized: boolean;
+  /** null = not sure. */
+  is_over_18_when_taken: boolean | null;
+  content_is_intimate: boolean;
+  /** false = threatened, not (yet) shared. */
+  shared_without_consent: boolean;
+  good_faith: boolean;
+}
+
+export interface NewCase {
+  attestation: Attestation;
+  hashes: string[];
+}
+
+export interface CreatedCase {
+  case_id: string;
+  case_number: string;
+  /** Shown once. With the case number, it signs in to the case. */
+  recovery_pin: string;
+  status: CaseStatus;
+  created_at: string;
+}
+
+export interface CaseView {
+  case_id: string;
+  case_number: string;
+  status: CaseStatus;
+  status_changed_at: string;
+  created_at: string;
+}
+
+export interface CaseDetails extends CaseView {
+  hash_count: number;
+  attestation_version: string | null;
+  attested_at: string | null;
+  /** null = never changed. */
+  pin_rotated_at: string | null;
+  session_expires_at: string;
+}
+
+export interface CaseSessionToken {
+  access_token: string;
+  token_type: "Bearer";
+  /** Seconds until it expires (900). */
+  expires_in: number;
+}
+
+export interface RotatedPin extends CaseSessionToken {
+  /** Shown once. The old PIN no longer works. */
+  recovery_pin: string;
+  pin_rotated_at: string;
+}
+
+const bearer = (token: string, method: "GET" | "POST"): RequestInit => ({
+  method,
+  headers: { authorization: `Bearer ${token}` },
+  cache: "no-store",
+});
+
+/** POST /api/cases: open an intake case with 1 to 10 fingerprints. */
+export const openCase = (newCase: NewCase) => call<CreatedCase>("/api/cases", json(newCase));
+
+/** POST /api/auth/case-session: trade a case number and recovery PIN for a 15-minute token. */
+export const startCaseSession = (caseNumber: string, recoveryPin: string) =>
+  call<CaseSessionToken>("/api/auth/case-session", json({ case_number: caseNumber, recovery_pin: recoveryPin }));
+
+/** GET /api/cases/me: the signed-in case. */
+export const getMyCase = (token: string) => call<CaseDetails>("/api/cases/me", bearer(token, "GET"));
+
+/** POST /api/cases/me/submit: submitted -> pending_review. */
+export const submitMyCase = (token: string) => call<CaseView>("/api/cases/me/submit", bearer(token, "POST"));
+
+/** POST /api/cases/me/withdraw: from any status that isn't final. */
+export const withdrawMyCase = (token: string) => call<CaseView>("/api/cases/me/withdraw", bearer(token, "POST"));
+
+/** POST /api/cases/me/pin: a new PIN and a new token. The old PIN and token stop working. */
+export const rotateMyPin = (token: string) => call<RotatedPin>("/api/cases/me/pin", bearer(token, "POST"));
