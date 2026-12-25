@@ -3,7 +3,7 @@
 #   docker compose up -d db redis     just the databases (for `cargo run` and `npm run dev`)
 #   docker compose up --build         the whole stack: website on http://localhost:5173
 #
-# WEBHOOK_SECRET is read from your .env file (copy .env.example first).
+# WEBHOOK_SECRET, JWT_CASE_KEY and COMPLAINT_ENC_KEY are read from your .env file (copy .env.example first).
 services:
   db:
     image: postgres:16            # needs version 14+ for bit_count()
@@ -47,6 +47,7 @@ services:
       PLATFORM_URL: http://mock-platform:9000           # for the website's "upload" check
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-dev-internal-token}
       JWT_CASE_KEY: ${JWT_CASE_KEY:?set JWT_CASE_KEY in .env (64 hex characters)}
+      COMPLAINT_ENC_KEY: ${COMPLAINT_ENC_KEY:?set COMPLAINT_ENC_KEY in .env (64 hex characters)}
     ports:
       - "8080:8080"
     depends_on:

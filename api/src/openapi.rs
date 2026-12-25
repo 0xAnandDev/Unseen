@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::error::{ErrorBody, ErrorCode};
 use crate::limits::Tier;
-use crate::{MAX_BODY_BYTES, auth, cases, intake, routes};
+use crate::{MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, routes};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -39,6 +39,7 @@ use crate::{MAX_BODY_BYTES, auth, cases, intake, routes};
 Every error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\n\
 Real cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at \
 `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. \
+The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. \
 After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n\
 `/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries \
 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused \
@@ -60,6 +61,9 @@ Demo only: not connected to real platforms.",
         intake::submit_case,
         intake::withdraw_case,
         intake::rotate_pin,
+        complaint::save_complaint,
+        complaint::my_complaint,
+        dossier::my_dossier,
         openapi_json,
     ),
     components(schemas(ErrorBody, ErrorCode, cases::CaseStatus)),
@@ -217,6 +221,7 @@ impl Modify for Conventions {
             let ops = [
                 (Method::GET, item.get.as_mut()),
                 (Method::POST, item.post.as_mut()),
+                (Method::PUT, item.put.as_mut()),
                 (Method::DELETE, item.delete.as_mut()),
             ];
             for (method, op) in ops {
@@ -296,6 +301,9 @@ mod tests {
             ("post", "/api/cases/me/submit"),
             ("post", "/api/cases/me/withdraw"),
             ("post", "/api/cases/me/pin"),
+            ("put", "/api/cases/me/complaint"),
+            ("get", "/api/cases/me/complaint"),
+            ("get", "/api/cases/me/dossier"),
             ("get", "/api/openapi.json"),
         ];
         let paths = doc["paths"].as_object().unwrap();
@@ -343,6 +351,9 @@ mod tests {
             ("post", "/api/cases/me/submit", "case:write"),
             ("post", "/api/cases/me/withdraw", "case:write"),
             ("post", "/api/cases/me/pin", "case:write"),
+            ("put", "/api/cases/me/complaint", "case:write"),
+            ("get", "/api/cases/me/complaint", "case:read"),
+            ("get", "/api/cases/me/dossier", "case:read"),
         ] {
             let op = &doc["paths"][path][method];
             assert_eq!(

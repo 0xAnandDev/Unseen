@@ -8,10 +8,14 @@ pub mod audit;
 pub mod auth;
 pub mod cases;
 pub mod client_ip;
+pub mod complaint;
+pub mod crypto;
+pub mod dossier;
 pub mod error;
 pub mod extract;
 pub mod intake;
 pub mod limits;
+pub mod ncrp;
 pub mod openapi;
 pub mod routes;
 pub mod session;
@@ -39,12 +43,13 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::cases::{CaseStatus, Transitioned};
+use crate::crypto::ComplaintKey;
 use crate::error::{ApiError, ErrorCode, error_response};
 use crate::limits::RateLimits;
 use crate::session::CaseJwtKey;
 
 /// The largest request body the API reads: 32 KiB. A case with ten fingerprints and an
-/// attestation is about 1 KiB, so this leaves plenty of room and stops memory abuse.
+/// attestation is about 1 KiB, and a usual complaint a few KiB in any script, so this leaves plenty of room and stops memory abuse.
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 
 /// Everything a request handler needs: the database, the job queue, and the demo links.
@@ -56,6 +61,8 @@ pub struct AppState {
     pub web: WebSettings,
     pub cases: CaseSettings,
     pub auth: AuthSettings,
+    /// Encrypts complaints (`COMPLAINT_ENC_KEY`).
+    pub complaint_key: ComplaintKey,
 }
 
 /// Keys for signing people in.
@@ -199,6 +206,11 @@ pub fn app(state: AppState) -> Router {
         .route("/cases/me/submit", post(intake::submit_case))
         .route("/cases/me/withdraw", post(intake::withdraw_case))
         .route("/cases/me/pin", post(intake::rotate_pin))
+        .route(
+            "/cases/me/complaint",
+            get(complaint::my_complaint).put(complaint::save_complaint),
+        )
+        .route("/cases/me/dossier", get(dossier::my_dossier))
         .route("/openapi.json", get(openapi::openapi_json))
         // `route_layer`: only matched routes are counted, and the route is known.
         .route_layer(middleware::from_fn_with_state(limits, limits::enforce));
@@ -206,7 +218,7 @@ pub fn app(state: AppState) -> Router {
     // Only the listed websites may call the API from a browser.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(state.web.allowed_origins.clone()))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
