@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use unseen_api::{
-    AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, expire_cases_before,
+    AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
+    expire_cases_before,
 };
 use unseen_common::{
     delivery_log::Stage,
@@ -62,6 +63,7 @@ async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
             web,
             cases: CaseSettings::default(),
             auth: AuthSettings::random(),
+            complaint_key: ComplaintKey::generate(),
         },
         queue,
     )

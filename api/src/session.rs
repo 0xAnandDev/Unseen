@@ -34,6 +34,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::crypto::key_from_hex;
 use crate::error::ApiError;
 
 /// The `aud` claim of every case session token.
@@ -60,20 +61,7 @@ impl CaseJwtKey {
     /// Parse 64 hex characters (any case). Anything else is refused, so a short or
     /// mistyped key can't silently weaken the signatures.
     pub fn from_hex(input: &str) -> Result<Self, String> {
-        let input = input.trim();
-        if input.len() != 64 {
-            return Err(format!(
-                "JWT_CASE_KEY must be 64 hex characters (32 bytes), got {}",
-                input.len()
-            ));
-        }
-        let mut key = [0u8; 32];
-        hex::decode_to_slice(input, &mut key)
-            .map_err(|_| "JWT_CASE_KEY must be 64 hex characters (0-9, a-f)".to_string())?;
-        if key.iter().all(|b| *b == key[0]) {
-            return Err("JWT_CASE_KEY must be random, not one repeated byte".into());
-        }
-        Ok(CaseJwtKey(key))
+        key_from_hex("JWT_CASE_KEY", input).map(CaseJwtKey)
     }
 
     /// A fresh random key (for tests and throwaway local runs).

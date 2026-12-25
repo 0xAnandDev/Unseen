@@ -85,8 +85,13 @@ PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 AUDIT_IP_KEY=<a third secret, made like the two in step 0>
 JWT_CASE_KEY=<a fourth secret, made the same way; required, the API won't start without it>
+COMPLAINT_ENC_KEY=<a fifth secret, made the same way; required, the API won't start without it>
 ```
 `ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
+
+> **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints in the database. If it is lost or changed, complaints saved before can't be read again, and a database backup doesn't help without it.
+>
+> **Updating a running deployment:** add `COMPLAINT_ENC_KEY` to the `api` service *before* deploying the version that needs it, or that version won't start.
 
 ### `worker`
 

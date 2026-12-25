@@ -1,4 +1,4 @@
-//! Axum's `Json` and `Path` extractors, but a bad body or path is answered with the
+//! Axum's `Json`, `Path` and `Query` extractors, but a bad body, path or query is answered with the
 //! API's usual JSON error (`{ "error", "code" }`) instead of plain text.
 
 use axum::extract::FromRequest;
@@ -16,3 +16,8 @@ pub struct Json<T>(pub T);
 #[derive(Debug, FromRequestParts)]
 #[from_request(via(axum::extract::Path), rejection(ApiError))]
 pub struct Path<T>(pub T);
+
+/// Values after the `?` in the URL. A wrong format gives 400 `bad_request`.
+#[derive(Debug, FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(ApiError))]
+pub struct Query<T>(pub T);

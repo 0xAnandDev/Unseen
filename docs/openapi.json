@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unseen API",
-    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -835,6 +835,263 @@
         }
       }
     },
+    "/api/cases/me/complaint": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The signed-in case's complaint, decrypted.",
+        "operationId": "my_complaint",
+        "responses": {
+          "200": {
+            "description": "The complaint",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedComplaint"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No complaint has been saved for this case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      },
+      "put": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Save the signed-in case's complaint, replacing any earlier one. It is stored encrypted.\nPossible until the case is final (`rejected`, `withdrawn` or `expired`).",
+        "operationId": "save_complaint",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Complaint"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComplaintReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The case is final",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "A field is missing, unknown, too long or not valid; `error` names it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:write"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/me/dossier": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The signed-in case as one document for filing: case number and dates, fingerprints,\nattestation and the decrypted complaint. `format=ncrp-in` adds the fields for\ncybercrime.gov.in. Unseen doesn't file it anywhere.",
+        "operationId": "my_dossier",
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`unseen.dossier/v1` (the default), or `ncrp-in` to add the fields for cybercrime.gov.in.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "ncrp-in"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The dossier",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dossier"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown `format`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No complaint has been saved for this case",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": [
@@ -904,6 +1161,49 @@
           "good_faith": {
             "type": "boolean",
             "description": "I am reporting in good faith and the information is true."
+          }
+        }
+      },
+      "AttestationRecord": {
+        "type": "object",
+        "description": "What the person confirmed when they opened the case.",
+        "required": [
+          "version",
+          "is_depicted_or_authorized",
+          "content_is_intimate",
+          "shared_without_consent",
+          "good_faith",
+          "attested_at"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "The wording they were shown.",
+            "example": "2026-12-v1"
+          },
+          "is_depicted_or_authorized": {
+            "type": "boolean"
+          },
+          "is_over_18_when_taken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`null` = not sure."
+          },
+          "content_is_intimate": {
+            "type": "boolean"
+          },
+          "shared_without_consent": {
+            "type": "boolean",
+            "description": "`false` = threatened, not (yet) shared."
+          },
+          "good_faith": {
+            "type": "boolean"
+          },
+          "attested_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -1063,6 +1363,116 @@
           }
         }
       },
+      "Complaint": {
+        "type": "object",
+        "description": "The complaint. Any UTF-8 text is accepted; lengths are in characters.",
+        "required": [
+          "category",
+          "incident_at",
+          "narrative",
+          "anonymous"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/ComplaintCategory"
+          },
+          "sub_category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "More detail on the category, in the person's words.",
+            "maxLength": 200
+          },
+          "incident_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it happened, as well as the person knows. Not more than a day in the future."
+          },
+          "delay_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it wasn't reported sooner.",
+            "maxLength": 500
+          },
+          "location": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Location",
+                "description": "Required unless `anonymous` is `true`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            },
+            "description": "Up to 10.",
+            "maxItems": 10
+          },
+          "narrative": {
+            "type": "string",
+            "description": "What happened, 1 to 1500 characters.",
+            "maxLength": 1500,
+            "minLength": 1
+          },
+          "suspect": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Suspect"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "anonymous": {
+            "type": "boolean",
+            "description": "The person wants to report without giving their name."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ComplaintCategory": {
+        "type": "string",
+        "description": "What kind of incident it is.",
+        "enum": [
+          "ncii_intimate_image",
+          "sextortion",
+          "impersonation",
+          "harassment"
+        ]
+      },
+      "ComplaintReceipt": {
+        "type": "object",
+        "description": "When the complaint was saved. Its content isn't repeated.",
+        "required": [
+          "case_id",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When a complaint was first saved for this case."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "CreatedCase": {
         "type": "object",
         "required": [
@@ -1161,6 +1571,100 @@
           "failed"
         ]
       },
+      "Dossier": {
+        "type": "object",
+        "description": "The filing dossier.",
+        "required": [
+          "schema",
+          "format",
+          "generated_at",
+          "case",
+          "evidence_hashes",
+          "attestation",
+          "complaint",
+          "complaint_created_at",
+          "complaint_updated_at"
+        ],
+        "properties": {
+          "schema": {
+            "type": "string",
+            "description": "Always `unseen.dossier/v1`.",
+            "example": "unseen.dossier/v1"
+          },
+          "format": {
+            "type": "string",
+            "description": "The format asked for.",
+            "example": "ncrp-in"
+          },
+          "generated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "case": {
+            "$ref": "#/components/schemas/DossierCase"
+          },
+          "evidence_hashes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceHash"
+            }
+          },
+          "attestation": {
+            "$ref": "#/components/schemas/AttestationRecord"
+          },
+          "complaint": {
+            "$ref": "#/components/schemas/Complaint",
+            "description": "The complaint as the person wrote it."
+          },
+          "complaint_created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "complaint_updated_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ncrp_safe_narrative": {
+            "type": "string",
+            "description": "Only with `format=ncrp-in`: the narrative, ready to paste into the portal's\nincident description. Letters, digits, spaces, full stops and commas only."
+          },
+          "ncrp": {
+            "$ref": "#/components/schemas/NcrpFields",
+            "description": "Only with `format=ncrp-in`."
+          }
+        }
+      },
+      "DossierCase": {
+        "type": "object",
+        "required": [
+          "case_id",
+          "case_number",
+          "status",
+          "created_at",
+          "status_changed_at"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status_changed_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "description": "The body of every error answer.",
@@ -1206,6 +1710,37 @@
           "queue_unavailable"
         ]
       },
+      "EvidenceHash": {
+        "type": "object",
+        "description": "One image, known only by its fingerprint.",
+        "required": [
+          "algorithm",
+          "pdq",
+          "recorded_at"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string",
+            "description": "Always `PDQ`: a perceptual hash, which also matches resized or re-saved copies.",
+            "example": "PDQ"
+          },
+          "pdq": {
+            "type": "string",
+            "description": "The 256-bit PDQ hash, 64 hex characters."
+          },
+          "file_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the image file. Always `null` for now: the image never leaves the\nperson's device, and the website sends only the PDQ hash."
+          },
+          "recorded_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -1230,6 +1765,34 @@
           "status": "ok"
         }
       },
+      "Location": {
+        "type": "object",
+        "description": "Where the person wants the complaint handled.",
+        "required": [
+          "state",
+          "district"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "example": "Karnataka",
+            "maxLength": 200
+          },
+          "district": {
+            "type": "string",
+            "example": "Bengaluru Urban",
+            "maxLength": 200
+          },
+          "police_station": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      },
       "Match": {
         "type": "object",
         "required": [
@@ -1245,6 +1808,77 @@
             "type": "integer",
             "format": "int32",
             "description": "Hamming distance: how many bits differ."
+          }
+        }
+      },
+      "NarrativeCheck": {
+        "type": "object",
+        "description": "How `ncrp_safe_narrative` relates to the portal's limits and to the person's own text.",
+        "required": [
+          "characters",
+          "min_characters",
+          "max_characters",
+          "meets_minimum",
+          "own_characters",
+          "case_facts_added",
+          "shortened"
+        ],
+        "properties": {
+          "characters": {
+            "type": "integer",
+            "description": "Length of `ncrp_safe_narrative`.",
+            "minimum": 0
+          },
+          "min_characters": {
+            "type": "integer",
+            "example": 200,
+            "minimum": 0
+          },
+          "max_characters": {
+            "type": "integer",
+            "example": 1500,
+            "minimum": 0
+          },
+          "meets_minimum": {
+            "type": "boolean",
+            "description": "`false` = still too short for the portal: the person should write more."
+          },
+          "own_characters": {
+            "type": "integer",
+            "description": "How much of it is the person's own narrative.",
+            "minimum": 0
+          },
+          "case_facts_added": {
+            "type": "boolean",
+            "description": "The person's own text was under the minimum, so sentences with facts already saved in\nthe case (date, category, platforms, case number) were added after it."
+          },
+          "shortened": {
+            "type": "boolean",
+            "description": "The end was cut to fit the maximum."
+          }
+        }
+      },
+      "NcrpFields": {
+        "type": "object",
+        "description": "Values in the form the portal asks for them.",
+        "required": [
+          "incident_date",
+          "incident_time",
+          "narrative_check"
+        ],
+        "properties": {
+          "incident_date": {
+            "type": "string",
+            "description": "Day/month/year, Indian time.",
+            "example": "20/12/2026"
+          },
+          "incident_time": {
+            "type": "string",
+            "description": "24-hour clock, Indian time.",
+            "example": "21:30"
+          },
+          "narrative_check": {
+            "$ref": "#/components/schemas/NarrativeCheck"
           }
         }
       },
@@ -1268,6 +1902,32 @@
             "minItems": 1
           }
         }
+      },
+      "Platform": {
+        "type": "object",
+        "description": "One website or app the incident happened on.",
+        "required": [
+          "platform_name"
+        ],
+        "properties": {
+          "platform_name": {
+            "type": "string",
+            "example": "Instagram",
+            "maxLength": 200
+          },
+          "profile_or_post_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to 10 `http(s)` addresses of profiles or posts. May be empty, for example for a\nthreat in a private chat.",
+            "example": [
+              "https://www.instagram.com/p/abc123/"
+            ],
+            "maxItems": 10
+          }
+        },
+        "additionalProperties": false
       },
       "RotatedPin": {
         "allOf": [
@@ -1294,6 +1954,29 @@
           }
         ],
         "description": "A new recovery PIN, and a session to go on with (sessions from before the change end)."
+      },
+      "SavedComplaint": {
+        "type": "object",
+        "description": "The saved complaint, decrypted.",
+        "required": [
+          "complaint",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "complaint": {
+            "$ref": "#/components/schemas/Complaint"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When a complaint was first saved for this case."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       },
       "SearchQuery": {
         "type": "object",
@@ -1376,6 +2059,49 @@
             "format": "date-time"
           }
         }
+      },
+      "Suspect": {
+        "type": "object",
+        "description": "What the person knows about who did it. Everything is optional.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          },
+          "handles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Usernames, up to 10.",
+            "maxItems": 10
+          },
+          "phone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500
+          }
+        },
+        "additionalProperties": false
       },
       "UploadCheck": {
         "type": "object",

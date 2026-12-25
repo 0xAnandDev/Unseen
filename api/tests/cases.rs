@@ -1,5 +1,6 @@
 //! Milestone 1: case lifecycle, sandbox/intake split, attestation and audit log.
 //! Milestone 3: case sessions (sign-in, JWT, lockout, PIN rotation, `/api/cases/me`).
+//! Milestone 4: encrypted complaints and the filing dossier.
 //! Needs Postgres and Redis, like `tests/api.rs`: `docker compose up -d db redis`,
 //! then `cargo test -- --include-ignored`.
 
@@ -21,6 +22,7 @@ use unseen_api::{
     audit::{self, Actor, ActorType},
     auth::lock_duration,
     cases::{self, CaseStatus},
+    crypto::ComplaintKey,
     queue_platform_event,
     session::{self, CaseJwtKey, SCOPE_READ},
 };
@@ -58,6 +60,7 @@ async fn state_with(cases: CaseSettings, web: WebSettings) -> (AppState, Queue) 
         web,
         cases,
         auth: AuthSettings::random(),
+        complaint_key: ComplaintKey::generate(),
     };
     (state, queue)
 }
@@ -1278,4 +1281,420 @@ async fn browsers_may_send_the_authorization_header() {
         .to_lowercase();
     assert!(allowed.contains("authorization"), "{allowed}");
     assert!(!allowed.contains("x-recovery-pin"), "{allowed}");
+}
+
+// ---------- complaints and the dossier (Milestone 4) ----------
+
+/// Words that appear in `complaint()` and must never be readable in the database.
+const PRIVATE_WORDS: [&str; 11] = [
+    "sextortion",
+    "gift cards",
+    "Karnataka",
+    "Mysuru",
+    "Instagram",
+    "instagram.com",
+    "धमकी",
+    "ashamed",
+    "bad_actor_77",
+    "+91 98765 43210",
+    "narrative",
+];
+
+fn complaint() -> Value {
+    json!({
+        "category": "sextortion",
+        "sub_category": "demanded gift cards",
+        "incident_at": "2026-12-20T21:30:00+05:30",
+        "delay_reason": "I was ashamed",
+        "location": { "state": "Karnataka", "district": "Mysuru", "police_station": null },
+        "platforms": [{
+            "platform_name": "Instagram",
+            "profile_or_post_urls": ["https://www.instagram.com/bad_actor_77/?hl=en"],
+        }],
+        "narrative": "He sent a धमकी & said: \"pay ₹5000 or else!\" 😟\nI didn't pay.",
+        "suspect": {
+            "name": null,
+            "handles": ["@bad_actor_77"],
+            "phone": "+91 98765 43210",
+            "email": null,
+            "notes": null,
+        },
+        "anonymous": false,
+    })
+}
+
+const COMPLAINT: &str = "/api/cases/me/complaint";
+const DOSSIER: &str = "/api/cases/me/dossier";
+
+async fn put_complaint(app: &Router, token: &str, body: &Value) -> (StatusCode, Value) {
+    let mut req = with_token("PUT", COMPLAINT, token);
+    req.headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    *req.body_mut() = Body::from(body.to_string());
+    let (status, _, body) = call_from(app, req, fresh_ip()).await;
+    (status, body)
+}
+
+async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, HeaderMap, Value) {
+    call_from(app, with_token("GET", path, token), fresh_ip()).await
+}
+
+/// A new intake case, signed in: (case ID, case number, token).
+async fn signed_in_case(app: &Router, hashes: &[String]) -> (Uuid, String, String) {
+    let created = open_case(app, hashes).await;
+    let (number, pin) = number_and_pin(&created);
+    let tok = token(app, &number, &pin).await;
+    (case_id_of(&created), number, tok)
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_complaint_round_trips_and_can_be_replaced() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+
+    let (status, _, body) = get(&router, &tok, COMPLAINT).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let (status, receipt) = put_complaint(&router, &tok, &complaint()).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["case_id"], case_id.to_string());
+    assert_eq!(receipt["created_at"], receipt["updated_at"]);
+
+    let (status, headers, saved) = get(&router, &tok, COMPLAINT).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let mut expected = complaint();
+    expected["incident_at"] = json!("2026-12-20T16:00:00Z"); // the same moment, in UTC
+    assert_eq!(saved["complaint"], expected, "text exactly as written");
+
+    let nonce = || async {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT nonce FROM case_complaints WHERE case_id = $1")
+            .bind(case_id)
+            .fetch_all(&state.pool)
+            .await
+            .unwrap()
+    };
+    let first = nonce().await;
+    let mut changed = complaint();
+    changed["narrative"] = json!("Something else");
+    let (status, second_receipt) = put_complaint(&router, &tok, &changed).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second_receipt["created_at"], receipt["created_at"]);
+    assert_ne!(second_receipt["updated_at"], receipt["updated_at"]);
+    let second = nonce().await;
+    assert_eq!((first.len(), second.len()), (1, 1), "still one row");
+    assert_ne!(first, second, "a new nonce for every save");
+    let (_, _, saved) = get(&router, &tok, COMPLAINT).await;
+    assert_eq!(saved["complaint"]["narrative"], "Something else");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_database_never_holds_readable_complaint_text() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    let (status, _) = put_complaint(&router, &tok, &complaint()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = put_complaint(&router, &tok, &complaint()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = get(&router, &tok, "/api/cases/me/dossier?format=ncrp-in").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (ciphertext, nonce, version): (Vec<u8>, Vec<u8>, i16) = sqlx::query_as(
+        "SELECT ciphertext, nonce, key_version FROM case_complaints WHERE case_id = $1",
+    )
+    .bind(case_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!((nonce.len(), version), (12, 1));
+    for word in PRIVATE_WORDS {
+        assert!(
+            !ciphertext
+                .windows(word.len())
+                .any(|w| w.eq_ignore_ascii_case(word.as_bytes())),
+            "{word} is readable in the ciphertext"
+        );
+    }
+
+    // Every row about this case, in every table, as text.
+    let mut everything = String::new();
+    for (table, key) in [
+        ("cases", "id"),
+        ("case_attestations", "case_id"),
+        ("case_complaints", "case_id"),
+        ("hashes", "case_id"),
+        ("audit_logs", "case_id"),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT row_to_json(t)::text FROM {table} t WHERE {key} = $1"
+        ))
+        .bind(case_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(!rows.is_empty(), "{table}");
+        everything += &rows.join("\n").to_lowercase();
+    }
+    for word in PRIVATE_WORDS {
+        assert!(!everything.contains(&word.to_lowercase()), "{word}");
+    }
+
+    // The audit log says that it happened, and nothing else.
+    let rows = audit_rows(&state.pool, case_id).await;
+    assert_eq!(
+        rows[2..],
+        [
+            (
+                "case.complaint_saved".to_string(),
+                json!({ "replaced": false, "key_version": 1 })
+            ),
+            (
+                "case.complaint_saved".to_string(),
+                json!({ "replaced": true, "key_version": 1 })
+            ),
+            (
+                "case.dossier_exported".to_string(),
+                json!({ "format": "ncrp-in" })
+            ),
+        ]
+    );
+    assert_eq!(audit::verify_chain(&state.pool).await.unwrap(), None);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn one_case_never_sees_anothers_complaint() {
+    let (state, router, _) = setup().await;
+    let (hash_a, hash_b) = (random_hash(), random_hash());
+    let (case_a, number_a, tok_a) = signed_in_case(&router, std::slice::from_ref(&hash_a)).await;
+    let (case_b, number_b, tok_b) = signed_in_case(&router, std::slice::from_ref(&hash_b)).await;
+    put_complaint(&router, &tok_a, &complaint()).await;
+
+    for path in [COMPLAINT, DOSSIER] {
+        let (status, _, body) = get(&router, &tok_b, path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    let mut other = complaint();
+    other["narrative"] = json!("B's own story");
+    put_complaint(&router, &tok_b, &other).await;
+
+    let (_, _, a) = get(&router, &tok_a, DOSSIER).await;
+    let (_, _, b) = get(&router, &tok_b, DOSSIER).await;
+    assert_eq!(a["case"]["case_number"], number_a);
+    assert_eq!(b["case"]["case_number"], number_b);
+    assert_eq!(a["evidence_hashes"][0]["pdq"], hash_a);
+    assert_eq!(b["evidence_hashes"][0]["pdq"], hash_b);
+    assert_eq!(a["complaint"]["narrative"], complaint()["narrative"]);
+    assert_eq!(b["complaint"]["narrative"], "B's own story");
+
+    // Even someone who can write to the database can't show A's complaint to B.
+    sqlx::query(
+        r#"UPDATE case_complaints b SET ciphertext = a.ciphertext, nonce = a.nonce
+           FROM case_complaints a WHERE a.case_id = $1 AND b.case_id = $2"#,
+    )
+    .bind(case_a)
+    .bind(case_b)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    for path in [COMPLAINT, DOSSIER] {
+        let (status, _, body) = get(&router, &tok_b, path).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(
+            body,
+            json!({ "error": "internal error", "code": "internal" })
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn complaint_routes_need_a_session_with_the_right_scope() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    put_complaint(&router, &tok, &complaint()).await;
+
+    for (method, path) in [("PUT", COMPLAINT), ("GET", COMPLAINT), ("GET", DOSSIER)] {
+        let mut req = with_token(method, path, "not.a.jwt");
+        req.headers_mut()
+            .insert("content-type", "application/json".parse().unwrap());
+        *req.body_mut() = Body::from(complaint().to_string());
+        let (status, _, body) = call_from(&router, req, fresh_ip()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(body["code"], "invalid_token");
+    }
+
+    let key = &state.auth.case_jwt_key;
+    let mut claims = session::issue(key, case_id, 0, chrono::Utc::now().timestamp()).claims;
+    claims.scope = vec![SCOPE_READ.into()];
+    let read_only = session::sign(key, &claims);
+    let (status, body) = put_complaint(&router, &read_only, &complaint()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "insufficient_scope");
+    for path in [COMPLAINT, DOSSIER] {
+        assert_eq!(get(&router, &read_only, path).await.0, StatusCode::OK);
+    }
+    claims.scope = vec!["case:write".into()];
+    let write_only = session::sign(key, &claims);
+    for path in [COMPLAINT, DOSSIER] {
+        let (status, _, _) = get(&router, &write_only, path).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_refused_complaint_saves_nothing() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    for (path, value) in [
+        ("/narrative", json!("x".repeat(1501))),
+        ("/narrative", json!("")),
+        ("/category", json!("something")),
+        ("/location", Value::Null),
+        ("/incident_at", json!("last week")),
+        (
+            "/platforms/0/profile_or_post_urls/0",
+            json!("javascript:alert(1)"),
+        ),
+    ] {
+        let mut body = complaint();
+        *body.pointer_mut(path).unwrap() = value;
+        let (status, body) = put_complaint(&router, &tok, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {body}");
+    }
+    let saved: i64 = sqlx::query_scalar("SELECT count(*) FROM case_complaints WHERE case_id = $1")
+        .bind(case_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, 0);
+    assert_eq!(audit_rows(&state.pool, case_id).await.len(), 2);
+
+    // Without a location it is fine when anonymous.
+    let mut body = complaint();
+    body["location"] = Value::Null;
+    body["anonymous"] = json!(true);
+    let (status, body) = put_complaint(&router, &tok, &body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_final_case_keeps_its_complaint_but_takes_no_changes() {
+    let (_, router, _) = setup().await;
+    let (_, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    put_complaint(&router, &tok, &complaint()).await;
+    call(&router, with_token("POST", "/api/cases/me/submit", &tok)).await;
+    let (status, _) = put_complaint(&router, &tok, &complaint()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "still open while waiting for review"
+    );
+
+    call(&router, with_token("POST", "/api/cases/me/withdraw", &tok)).await;
+    let (status, body) = put_complaint(&router, &tok, &complaint()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _, dossier) = get(&router, &tok, DOSSIER).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dossier["case"]["status"], "withdrawn");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_ncrp_dossier_has_everything_for_filing() {
+    let (_, router, _) = setup().await;
+    let hashes = [random_hash(), random_hash()];
+    let (case_id, number, tok) = signed_in_case(&router, &hashes).await;
+    put_complaint(&router, &tok, &complaint()).await;
+
+    let (status, headers, d) = get(&router, &tok, "/api/cases/me/dossier?format=ncrp-in").await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(d["schema"], "unseen.dossier/v1");
+    assert_eq!(d["format"], "ncrp-in");
+    assert!(d["generated_at"].is_string());
+    assert_eq!(d["case"]["case_id"], case_id.to_string());
+    assert_eq!(d["case"]["case_number"], number);
+    assert!(d["case"]["created_at"].is_string());
+    let listed = d["evidence_hashes"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    for (entry, hash) in listed.iter().zip(&hashes) {
+        assert_eq!(entry["algorithm"], "PDQ");
+        assert_eq!(&entry["pdq"], hash);
+        assert!(entry["file_sha256"].is_null() && entry["recorded_at"].is_string());
+    }
+    for (field, value) in attestation().as_object().unwrap() {
+        assert_eq!(&d["attestation"][field], value, "{field}");
+    }
+    assert!(d["attestation"]["attested_at"].is_string());
+    assert_eq!(d["complaint"]["narrative"], complaint()["narrative"]);
+    assert_eq!(d["ncrp"]["incident_date"], "20/12/2026");
+    assert_eq!(d["ncrp"]["incident_time"], "21:30");
+
+    // Too short for the portal: cleaned, then filled up with facts from the case.
+    let text = d["ncrp_safe_narrative"].as_str().unwrap();
+    let own = "He sent a धमकी and said pay Rs 5000 or else. I didnt pay.";
+    assert!(text.starts_with(own), "{text}");
+    assert!(text.contains("20 December 2026 at 21.30 Indian time"));
+    let length = text.chars().count();
+    assert!((200..=1500).contains(&length), "{length}");
+    assert!(!text.contains(|c: char| c.is_ascii_punctuation() && c != '.' && c != ','));
+    assert!(!text.contains(['\n', '😟', '₹']));
+    assert_eq!(
+        d["ncrp"]["narrative_check"],
+        json!({
+            "characters": length,
+            "min_characters": 200,
+            "max_characters": 1500,
+            "meets_minimum": true,
+            "own_characters": own.chars().count(),
+            "case_facts_added": true,
+            "shortened": false,
+        })
+    );
+
+    // A full-length narrative stays the person's own words, within the maximum.
+    let mut long = complaint();
+    long["narrative"] = json!("Me & him. ".repeat(150));
+    put_complaint(&router, &tok, &long).await;
+    let (_, _, d) = get(&router, &tok, "/api/cases/me/dossier?format=ncrp-in").await;
+    let text = d["ncrp_safe_narrative"].as_str().unwrap();
+    assert!(text.chars().count() <= 1500 && text.ends_with("Me and him."));
+    assert_eq!(d["ncrp"]["narrative_check"]["case_facts_added"], false);
+    assert_eq!(d["ncrp"]["narrative_check"]["shortened"], true);
+
+    // Without a format: the same document without the portal's fields.
+    let (status, _, plain) = get(&router, &tok, DOSSIER).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plain["format"], "unseen.dossier/v1");
+    assert!(plain.get("ncrp").is_none() && plain.get("ncrp_safe_narrative").is_none());
+    for bad in ["?format=pdf", "?format=", "?format=ncrp-in&format=ncrp-in"] {
+        let (status, _, body) = get(&router, &tok, &format!("{DOSSIER}{bad}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(body["code"], "bad_request", "{bad}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn browsers_may_put_a_complaint() {
+    let web = WebSettings {
+        allowed_origins: vec!["https://unseen.example".parse().unwrap()],
+        behind_proxy: false,
+    };
+    let (state, _) = state_with(CaseSettings::default(), web).await;
+    let req = Request::builder()
+        .method("OPTIONS")
+        .uri(COMPLAINT)
+        .header("origin", "https://unseen.example")
+        .header("access-control-request-method", "PUT")
+        .body(Body::empty())
+        .unwrap();
+    let (_, headers, _) = call_from(&app(state), req, [127, 0, 0, 1]).await;
+    let allowed = headers["access-control-allow-methods"].to_str().unwrap();
+    assert!(allowed.contains("PUT"), "{allowed}");
 }

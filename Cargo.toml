@@ -11,6 +11,8 @@ members = ["common", "api", "worker", "mock-platform"]
 unseen-common = { path = "common" }
 mock-platform = { path = "mock-platform" }
 
+# Encrypts complaints at rest. Nonces come from `rand`, so its own random source is left out.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 argon2 = "0.6"
 # URL-safe base64 for the case-session JWTs (signed with hmac + sha2 below).
 base64 = "0.22"
