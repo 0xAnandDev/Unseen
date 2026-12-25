@@ -1,5 +1,5 @@
 //! The real intake flow: a person opens a case, confirms the attestation, and sends it
-//! for review. Nothing is sent to any platform until a reviewer approves it (Milestone 5).
+//! for review. Nothing is sent to any platform until a reviewer approves it (see `review.rs`).
 //!
 //! The person gets a case number and a recovery PIN, shown once. They trade those for
 //! a 15-minute case session at `POST /api/auth/case-session` (see `auth.rs`), and use

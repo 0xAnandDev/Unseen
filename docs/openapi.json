@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unseen API",
-    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\nReviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -301,7 +301,7 @@
         "tags": [
           "sandbox"
         ],
-        "summary": "\"If someone uploaded pictures with these fingerprints to the platform, would they be blocked?\"\nEach is passed on to the mock platform's `/uploads/check`; only fingerprints are sent.\nSeveral at once, so the demo's six copies count as one request against the rate limit.",
+        "summary": "\"If someone uploaded pictures with these fingerprints to the platform, would they be blocked?\"\nEach is passed on to the mock platform's `/uploads/check`; only fingerprints are sent.\nA match with a real (intake) case is answered as not blocked: this endpoint is public, and\nwould otherwise tell anyone who has a picture whether it was reported.\nSeveral at once, so the demo's six copies count as one request against the rate limit.",
         "operationId": "demo_upload_check",
         "requestBody": {
           "content": {
@@ -1092,6 +1092,411 @@
         }
       }
     },
+    "/api/auth/reviewer-session": {
+      "post": {
+        "tags": [
+          "review"
+        ],
+        "summary": "Sign in as a reviewer. Returns a 15-minute reviewer session token.",
+        "operationId": "reviewer_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewerCredentials"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerSessionToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The key is right but `reviewer_id` is empty, too long or has other characters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Wrong reviewer key (`code`: `unauthorized`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "The body has the wrong shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 5,
+          "name": "auth",
+          "replenish_every_ms": 12000
+        }
+      }
+    },
+    "/api/review/cases": {
+      "get": {
+        "tags": [
+          "review"
+        ],
+        "summary": "Cases waiting for review, longest waiting first. `status` also lists decided ones.",
+        "operationId": "list_cases",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "description": "`pending_review` (the default), `approved` or `rejected`.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/CaseStatus"
+            },
+            "example": "pending_review"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Cases per page, 1 to 100. Default 25.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "example": 25
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "`next_cursor` from the page before.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of cases",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewQueue"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Another `status`, a `limit` outside 1 to 100, or a bad `cursor`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid reviewer session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `review:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "reviewer_session": [
+              "review:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/review/cases/{case_number}": {
+      "get": {
+        "tags": [
+          "review"
+        ],
+        "summary": "One case with its fingerprints, attestation, complaint summary and decision.\nOpening it is recorded in the audit log.",
+        "operationId": "get_case",
+        "parameters": [
+          {
+            "name": "case_number",
+            "in": "path",
+            "description": "Any case, dashes optional",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The case",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewCase"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid reviewer session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `review:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No intake case with this number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The case hasn't been sent for review, or was withdrawn",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "reviewer_session": [
+              "review:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/review/cases/{case_number}/decision": {
+      "post": {
+        "tags": [
+          "review"
+        ],
+        "summary": "Approve or reject a case that is `pending_review`. Each case is decided once: if two\nreviewers answer at the same time, the second gets `409`. Approving queues a `hash.added`\nwebhook for every fingerprint; rejecting queues nothing.",
+        "operationId": "decide",
+        "parameters": [
+          {
+            "name": "case_number",
+            "in": "path",
+            "description": "Any case, dashes optional",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Decided",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid reviewer session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `review:write` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No intake case with this number",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The case is not `pending_review`: already decided, withdrawn, or not sent for review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "A rejection without a `reason`, a `reason` over 1000 characters, or the body has the wrong shape",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "The platform notifications could not be queued; the case is still `pending_review`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "reviewer_session": [
+              "review:write"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": [
@@ -1473,6 +1878,61 @@
           }
         }
       },
+      "ComplaintSummary": {
+        "type": "object",
+        "description": "The parts of the complaint a decision needs, decrypted. Left out: the person's place and\npolice station, their reason for a delay, and what they wrote about the suspect.",
+        "required": [
+          "category",
+          "incident_at",
+          "platforms",
+          "narrative",
+          "anonymous",
+          "has_suspect_details",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/ComplaintCategory"
+          },
+          "sub_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "incident_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "platforms": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Platform"
+            }
+          },
+          "narrative": {
+            "type": "string",
+            "description": "What happened, as the person wrote it. Plain text from the public: don't render it as HTML."
+          },
+          "anonymous": {
+            "type": "boolean",
+            "description": "The person wants to report without giving their name."
+          },
+          "has_suspect_details": {
+            "type": "boolean",
+            "description": "Whether they wrote anything about who did it."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "CreatedCase": {
         "type": "object",
         "required": [
@@ -1504,6 +1964,68 @@
             "format": "date-time"
           }
         }
+      },
+      "Decision": {
+        "type": "string",
+        "enum": [
+          "approve",
+          "reject"
+        ]
+      },
+      "DecisionReceipt": {
+        "type": "object",
+        "description": "A decision that was made.",
+        "required": [
+          "case_number",
+          "status",
+          "reviewed_by",
+          "reviewed_at",
+          "webhooks_queued"
+        ],
+        "properties": {
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus",
+            "description": "`approved` or `rejected`."
+          },
+          "reviewed_by": {
+            "type": "string",
+            "example": "asha.r"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "webhooks_queued": {
+            "type": "integer",
+            "description": "`hash.added` webhooks queued: one per fingerprint when approved, 0 when rejected.",
+            "minimum": 0
+          }
+        }
+      },
+      "DecisionRequest": {
+        "type": "object",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/Decision"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Required to reject, optional to approve. Stored readable next to the case (unlike the\ncomplaint, which is encrypted), so keep personal details out of it.",
+            "example": "The attestation and the complaint contradict each other",
+            "maxLength": 1000
+          }
+        },
+        "additionalProperties": false
       },
       "Deliveries": {
         "type": "object",
@@ -1929,6 +2451,214 @@
         },
         "additionalProperties": false
       },
+      "QueuedCase": {
+        "type": "object",
+        "description": "A case in the queue. Never the fingerprints, the complaint or the recovery PIN.",
+        "required": [
+          "case_number",
+          "status",
+          "created_at",
+          "status_changed_at",
+          "hash_count",
+          "has_complaint",
+          "attestation"
+        ],
+        "properties": {
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status_changed_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "For `pending_review`: when the person sent it for review."
+          },
+          "hash_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many fingerprints the case holds."
+          },
+          "has_complaint": {
+            "type": "boolean",
+            "description": "Whether the person saved a written complaint."
+          },
+          "attestation": {
+            "$ref": "#/components/schemas/AttestationRecord"
+          }
+        }
+      },
+      "ReviewCase": {
+        "type": "object",
+        "description": "Everything a reviewer sees of one case.",
+        "required": [
+          "case_id",
+          "case_number",
+          "status",
+          "created_at",
+          "status_changed_at",
+          "hashes",
+          "attestation"
+        ],
+        "properties": {
+          "case_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "case_number": {
+            "type": "string",
+            "example": "UNS-7K4Q-9M2X-ZP3D"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CaseStatus"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status_changed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "hashes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The PDQ fingerprints, 64 hex characters each."
+          },
+          "attestation": {
+            "$ref": "#/components/schemas/AttestationRecord"
+          },
+          "complaint": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComplaintSummary",
+                "description": "`null` if the person didn't write one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "review": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReviewRecord",
+                "description": "`null` while the case waits."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ReviewQueue": {
+        "type": "object",
+        "description": "One page of the queue.",
+        "required": [
+          "cases"
+        ],
+        "properties": {
+          "cases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueuedCase"
+            },
+            "description": "In the order they reached this status, oldest first."
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `cursor` for the next page; `null` on the last one."
+          }
+        }
+      },
+      "ReviewRecord": {
+        "type": "object",
+        "description": "The decision on a case.",
+        "required": [
+          "reviewed_by",
+          "reviewed_at"
+        ],
+        "properties": {
+          "reviewed_by": {
+            "type": "string",
+            "example": "asha.r"
+          },
+          "reviewed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ReviewerCredentials": {
+        "type": "object",
+        "required": [
+          "reviewer_id",
+          "reviewer_key"
+        ],
+        "properties": {
+          "reviewer_id": {
+            "type": "string",
+            "description": "Who is signing in, as it should appear in the audit log. 1 to 64 letters, digits or\n`. _ - @`; stored in lowercase.",
+            "example": "asha.r",
+            "maxLength": 64,
+            "minLength": 1
+          },
+          "reviewer_key": {
+            "type": "string",
+            "description": "The shared reviewer key (`REVIEWER_API_KEY`), 64 hex characters."
+          }
+        }
+      },
+      "ReviewerSessionToken": {
+        "type": "object",
+        "description": "A reviewer session token.",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "reviewer_id"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "A JWT (`HS256`, `aud` = `unseen-reviewer`, `sub` = reviewer ID, `scope` =\n`[\"review:read\", \"review:write\"]`). Send it as `Authorization: Bearer <access_token>`."
+          },
+          "token_type": {
+            "type": "string",
+            "description": "Always `Bearer`.",
+            "example": "Bearer"
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until it expires: 900.",
+            "example": 900
+          },
+          "reviewer_id": {
+            "type": "string",
+            "description": "The reviewer ID as it will be recorded.",
+            "example": "asha.r"
+          }
+        }
+      },
       "RotatedPin": {
         "allOf": [
           {
@@ -2232,6 +2962,12 @@
         "bearerFormat": "JWT",
         "description": "A 15-minute case session from `POST /api/auth/case-session`. Scopes: `case:read`, `case:write`"
       },
+      "reviewer_session": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "A 15-minute reviewer session from `POST /api/auth/reviewer-session`. Scopes: `review:read`, `review:write`"
+      },
       "secret_key": {
         "type": "apiKey",
         "in": "header",
@@ -2248,6 +2984,10 @@
     {
       "name": "cases",
       "description": "Real reports: wait for review before any platform hears of them. Sign in with the case number and recovery PIN to get a case session"
+    },
+    {
+      "name": "review",
+      "description": "For reviewers: the queue of real reports, and approving or rejecting them"
     },
     {
       "name": "service",

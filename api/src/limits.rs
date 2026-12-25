@@ -7,10 +7,10 @@
 //!
 //! | Tier          | Routes                                         | Burst | Then         |
 //! |---------------|------------------------------------------------|-------|--------------|
-//! | `standard`    | sandbox demo, search, deliveries, OpenAPI      | 10    | 1 per 0.5 s  |
+//! | `standard`    | sandbox demo, search, deliveries, OpenAPI, `/api/review/…` | 10    | 1 per 0.5 s  |
 //! | `case_open`   | `POST /api/cases`                              | 5     | 1 per 60 s   |
 //! | `case_access` | `/api/cases/me/…` (case session)               | 10    | 1 per 6 s    |
-//! | `auth`        | `POST /api/auth/case-session` (sign-in)        | 5     | 1 per 12 s   |
+//! | `auth`        | `POST /api/auth/…` (case and reviewer sign-in) | 5     | 1 per 12 s   |
 //!
 //! Every answer carries `X-RateLimit-Limit` (the burst), `X-RateLimit-Remaining` and
 //! `X-RateLimit-Reset` (seconds until the bucket is full again). A refused request gets
@@ -292,6 +292,14 @@ mod tests {
         let cases = [
             (Method::POST, "/api/cases", CaseOpen),
             (Method::POST, "/api/auth/case-session", Auth),
+            (Method::POST, "/api/auth/reviewer-session", Auth),
+            (Method::GET, "/api/review/cases", Standard),
+            (Method::GET, "/api/review/cases/{case_number}", Standard),
+            (
+                Method::POST,
+                "/api/review/cases/{case_number}/decision",
+                Standard,
+            ),
             (Method::GET, "/api/cases/me", CaseAccess),
             (Method::GET, "/api/cases/me/status", CaseAccess),
             (Method::POST, "/api/cases/me/submit", CaseAccess),

@@ -17,6 +17,8 @@ pub mod intake;
 pub mod limits;
 pub mod ncrp;
 pub mod openapi;
+pub mod review;
+pub mod reviewer;
 pub mod routes;
 pub mod session;
 
@@ -43,9 +45,10 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::cases::{CaseStatus, Transitioned};
-use crate::crypto::ComplaintKey;
+use crate::crypto::{ComplaintKey, check_distinct};
 use crate::error::{ApiError, ErrorCode, error_response};
 use crate::limits::RateLimits;
+use crate::reviewer::{ReviewerApiKey, ReviewerJwtKey};
 use crate::session::CaseJwtKey;
 
 /// The largest request body the API reads: 32 KiB. A case with ten fingerprints and an
@@ -71,24 +74,49 @@ pub struct AuthSettings {
     /// Signs case session tokens (`JWT_CASE_KEY`, 64 hex characters). Changing it
     /// ends every open case session.
     pub case_jwt_key: CaseJwtKey,
+    /// What reviewers sign in with (`REVIEWER_API_KEY`), kept only as a digest.
+    pub reviewer_api_key: ReviewerApiKey,
+    /// Signs reviewer session tokens (`JWT_REVIEWER_KEY`). Changing it ends every open
+    /// reviewer session.
+    pub reviewer_jwt_key: ReviewerJwtKey,
 }
 
 impl AuthSettings {
-    /// Read `JWT_CASE_KEY`. Required: the API won't start without a valid one.
+    /// Read `JWT_CASE_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY`. All are required, and
+    /// they must differ from each other and from `COMPLAINT_ENC_KEY`: the API won't start
+    /// otherwise.
     pub fn from_env() -> Result<Self, String> {
-        let key = std::env::var("JWT_CASE_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .ok_or("JWT_CASE_KEY must be set: 64 random hex characters (see .env.example)")?;
-        Ok(AuthSettings {
-            case_jwt_key: CaseJwtKey::from_hex(&key)?,
-        })
+        let get = |name: &str| std::env::var(name).unwrap_or_default();
+        let required = |name: &str| {
+            Some(get(name))
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("{name} must be set: 64 random hex characters (see .env.example)")
+                })
+        };
+        let settings = AuthSettings {
+            case_jwt_key: CaseJwtKey::from_hex(&required("JWT_CASE_KEY")?)?,
+            reviewer_api_key: ReviewerApiKey::from_hex(&required("REVIEWER_API_KEY")?)?,
+            reviewer_jwt_key: ReviewerJwtKey::from_hex(&required("JWT_REVIEWER_KEY")?)?,
+        };
+        check_distinct(
+            &[
+                "JWT_CASE_KEY",
+                "COMPLAINT_ENC_KEY",
+                "REVIEWER_API_KEY",
+                "JWT_REVIEWER_KEY",
+            ]
+            .map(|name| (name, get(name))),
+        )?;
+        Ok(settings)
     }
 
-    /// A random key, for tests.
+    /// Random keys, for tests.
     pub fn random() -> Self {
         AuthSettings {
             case_jwt_key: CaseJwtKey::generate(),
+            reviewer_api_key: ReviewerApiKey::generate(),
+            reviewer_jwt_key: ReviewerJwtKey::generate(),
         }
     }
 }
@@ -211,6 +239,10 @@ pub fn app(state: AppState) -> Router {
             get(complaint::my_complaint).put(complaint::save_complaint),
         )
         .route("/cases/me/dossier", get(dossier::my_dossier))
+        .route("/auth/reviewer-session", post(reviewer::reviewer_session))
+        .route("/review/cases", get(review::list_cases))
+        .route("/review/cases/{case_number}", get(review::get_case))
+        .route("/review/cases/{case_number}/decision", post(review::decide))
         .route("/openapi.json", get(openapi::openapi_json))
         // `route_layer`: only matched routes are counted, and the route is known.
         .route_layer(middleware::from_fn_with_state(limits, limits::enforce));
@@ -285,7 +317,7 @@ pub async fn expire_cases_before(
     Ok(due.len())
 }
 
-/// Queue the webhooks a state change calls for, one per fingerprint.
+/// Queue the webhooks a state change calls for, one per fingerprint: all of them or none.
 /// Call before committing, so the change is undone if Redis can't take the jobs.
 pub async fn queue_platform_event(
     state: &AppState,
@@ -295,13 +327,20 @@ pub async fn queue_platform_event(
     let Some(event) = moved.event else {
         return Ok(());
     };
-    for hash in &moved.hashes {
-        // Written before the job, so "queued" always comes first in the history.
+    // Written before the jobs, so "queued" always comes first in the history.
+    for _ in &moved.hashes {
         let entry = DeliveryLogEntry::new(event, Stage::Queued, 0);
         if let Err(e) = state.queue.log_delivery(case_id, &entry).await {
             tracing::warn!(%case_id, error = %e, "could not record delivery history");
+            break; // Redis isn't answering: don't wait for it once per fingerprint.
         }
-        state.queue.push(&Job::new(event, case_id, hash)).await?;
     }
+    let jobs: Vec<Job> = moved
+        .hashes
+        .iter()
+        .map(|hash| Job::new(event, case_id, hash))
+        .collect();
+    // In one command: a case must never be left with only some of its fingerprints queued.
+    state.queue.push_all(&jobs).await?;
     Ok(())
 }

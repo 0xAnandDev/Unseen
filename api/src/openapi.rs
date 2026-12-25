@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::error::{ErrorBody, ErrorCode};
 use crate::limits::Tier;
-use crate::{MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, routes};
+use crate::{MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, review, reviewer, routes};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -41,6 +41,8 @@ Real cases: open one with `POST /api/cases` (you get a case number and a recover
 `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. \
 The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. \
 After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n\
+Reviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval \
+sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n\
 `/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries \
 `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused \
 request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\n\
@@ -64,12 +66,17 @@ Demo only: not connected to real platforms.",
         complaint::save_complaint,
         complaint::my_complaint,
         dossier::my_dossier,
+        reviewer::reviewer_session,
+        review::list_cases,
+        review::get_case,
+        review::decide,
         openapi_json,
     ),
     components(schemas(ErrorBody, ErrorCode, cases::CaseStatus)),
     tags(
         (name = "sandbox", description = "The public demo: approved at once, only sent to sandbox platforms, expires after a day"),
         (name = "cases", description = "Real reports: wait for review before any platform hears of them. Sign in with the case number and recovery PIN to get a case session"),
+        (name = "review", description = "For reviewers: the queue of real reports, and approving or rejecting them"),
         (name = "service", description = "Health and this document"),
     ),
     modifiers(&Conventions),
@@ -174,6 +181,19 @@ impl Modify for Conventions {
                     .description(Some(
                         "A 15-minute case session from `POST /api/auth/case-session`. \
                          Scopes: `case:read`, `case:write`",
+                    ))
+                    .build(),
+            ),
+        );
+        components.add_security_scheme(
+            "reviewer_session",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("JWT")
+                    .description(Some(
+                        "A 15-minute reviewer session from `POST /api/auth/reviewer-session`. \
+                         Scopes: `review:read`, `review:write`",
                     ))
                     .build(),
             ),
@@ -304,6 +324,10 @@ mod tests {
             ("put", "/api/cases/me/complaint"),
             ("get", "/api/cases/me/complaint"),
             ("get", "/api/cases/me/dossier"),
+            ("post", "/api/auth/reviewer-session"),
+            ("get", "/api/review/cases"),
+            ("get", "/api/review/cases/{case_number}"),
+            ("post", "/api/review/cases/{case_number}/decision"),
             ("get", "/api/openapi.json"),
         ];
         let paths = doc["paths"].as_object().unwrap();
@@ -333,7 +357,9 @@ mod tests {
         // The PIN header routes are gone; the session routes take a bearer token.
         let paths: Vec<&String> = paths.keys().collect();
         assert!(
-            !paths.iter().any(|p| p.contains("{case_number}")),
+            !paths
+                .iter()
+                .any(|p| p.starts_with("/api/cases/") && p.contains("{case_number}")),
             "{paths:?}"
         );
         let auth = &doc["paths"]["/api/auth/case-session"]["post"];
@@ -365,6 +391,33 @@ mod tests {
                 "{method} {path}"
             );
             assert!(op["responses"]["401"].is_object(), "{method} {path}");
+        }
+
+        let sign_in = &doc["paths"]["/api/auth/reviewer-session"]["post"];
+        assert_eq!(sign_in["x-rate-limit-tier"]["name"], "auth");
+        assert_eq!(
+            doc["components"]["securitySchemes"]["reviewer_session"]["scheme"],
+            "bearer"
+        );
+        for (method, path, scope) in [
+            ("get", "/api/review/cases", "review:read"),
+            ("get", "/api/review/cases/{case_number}", "review:read"),
+            (
+                "post",
+                "/api/review/cases/{case_number}/decision",
+                "review:write",
+            ),
+        ] {
+            let op = &doc["paths"][path][method];
+            assert_eq!(
+                op["security"],
+                json!([{ "reviewer_session": [scope] }]),
+                "{method} {path}"
+            );
+            assert_eq!(op["x-rate-limit-tier"]["name"], "standard");
+            for status in ["401", "403"] {
+                assert!(op["responses"][status].is_object(), "{method} {path}");
+            }
         }
     }
 

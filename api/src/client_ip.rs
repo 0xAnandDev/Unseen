@@ -62,6 +62,11 @@ impl ClientIp {
         Actor::victim(self.hmac(state))
     }
 
+    /// The audit actor for a signed-in reviewer making this request.
+    pub fn reviewer(&self, state: &AppState, reviewer_id: &str) -> Actor {
+        Actor::reviewer(reviewer_id, self.hmac(state))
+    }
+
     /// HMAC of the IP with `AUDIT_IP_KEY`; `None` without a key or an IP.
     pub fn hmac(&self, state: &AppState) -> Option<String> {
         let key = state.cases.audit_ip_key.as_deref()?;

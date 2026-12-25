@@ -86,12 +86,18 @@ INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 AUDIT_IP_KEY=<a third secret, made like the two in step 0>
 JWT_CASE_KEY=<a fourth secret, made the same way; required, the API won't start without it>
 COMPLAINT_ENC_KEY=<a fifth secret, made the same way; required, the API won't start without it>
+REVIEWER_API_KEY=<a sixth secret, made the same way; required, reviewers sign in with it>
+JWT_REVIEWER_KEY=<a seventh secret, made the same way; required, the API won't start without it>
 ```
 `ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
 
 > **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints in the database. If it is lost or changed, complaints saved before can't be read again, and a database backup doesn't help without it.
 >
-> **Updating a running deployment:** add `COMPLAINT_ENC_KEY` to the `api` service *before* deploying the version that needs it, or that version won't start.
+> **Updating a running deployment:** add `COMPLAINT_ENC_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY` to the `api` service *before* deploying the version that needs them, or that version won't start. `JWT_CASE_KEY` and these three must be four different values.
+>
+> **`REVIEWER_API_KEY` approves real cases.** Give it only to reviewers, through a password manager. When someone leaves, change it, and change `JWT_REVIEWER_KEY` too to end sessions that are still open.
+>
+> **Where approvals go:** the `worker` sends every webhook to its one `PLATFORM_WEBHOOK_URL`. With the values below that is the mock platform, so approving a real case blocks it there and nowhere else.
 
 ### `worker`
 

@@ -1,0 +1,826 @@
+//! Milestone 5: reviewer sessions, the review queue, decisions and their webhooks.
+//! Needs Postgres and Redis, like `tests/cases.rs`.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::ConnectInfo,
+    http::{HeaderMap, Request, StatusCode, header},
+};
+use chrono::Utc;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tower::ServiceExt;
+use unseen_api::{
+    AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, audit,
+    crypto::ComplaintKey,
+    reviewer::{self, ReviewerApiKey, ReviewerJwtKey, SCOPE_READ},
+    session,
+};
+use unseen_common::{delivery_log::Stage, job::Event, queue::Queue};
+use uuid::Uuid;
+
+/// Only for these tests.
+const REVIEWER_KEY: &str = "5b1f0c9e7a3d42688f10b2c4d6e8fa0b1c3d5e7f90a2b4c6d8eaf0c2e4061728";
+const QUEUE: &str = "/api/review/cases";
+
+fn redis_url() -> String {
+    std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into())
+}
+
+async fn state_with(redis: &str, demo: DemoLinks) -> AppState {
+    dotenvy::dotenv().ok();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("Postgres must be running");
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let queue = Queue::connect(redis, &format!("unseen-test-{}", Uuid::new_v4()))
+        .await
+        .expect("Redis must be running");
+    AppState {
+        pool,
+        queue,
+        demo,
+        web: WebSettings::default(),
+        cases: CaseSettings {
+            audit_ip_key: Some(b"test-audit-key".to_vec()),
+            ..Default::default()
+        },
+        auth: AuthSettings {
+            reviewer_api_key: ReviewerApiKey::from_hex(REVIEWER_KEY).unwrap(),
+            ..AuthSettings::random()
+        },
+        complaint_key: ComplaintKey::generate(),
+    }
+}
+
+async fn setup() -> (AppState, Router) {
+    let state = state_with(&redis_url(), DemoLinks::default()).await;
+    (state.clone(), app(state))
+}
+
+/// Send a request from a new address each time, so rate limits stay out of the way.
+async fn call(app: &Router, mut req: Request<Body>) -> (StatusCode, HeaderMap, Value) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let ip = [10, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((ip, 5555))));
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, body)
+}
+
+fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap()
+}
+
+async fn sign_in(app: &Router, id: &str, key: &str) -> (StatusCode, HeaderMap, Value) {
+    let body = json!({ "reviewer_id": id, "reviewer_key": key });
+    call(
+        app,
+        request("POST", "/api/auth/reviewer-session", None, Some(body)),
+    )
+    .await
+}
+
+async fn reviewer(app: &Router, id: &str) -> String {
+    let (status, _, body) = sign_in(app, id, REVIEWER_KEY).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["access_token"].as_str().unwrap().to_string()
+}
+
+async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, HeaderMap, Value) {
+    call(app, request("GET", path, Some(token), None)).await
+}
+
+async fn decide(app: &Router, token: &str, number: &str, body: Value) -> (StatusCode, Value) {
+    let path = format!("{QUEUE}/{number}/decision");
+    let (status, _, body) = call(app, request("POST", &path, Some(token), Some(body))).await;
+    (status, body)
+}
+
+fn approve() -> Value {
+    json!({ "decision": "approve" })
+}
+
+fn reject() -> Value {
+    json!({ "decision": "reject", "reason": "the fingerprints are of a public logo" })
+}
+
+fn random_hash() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+struct Case {
+    id: Uuid,
+    number: String,
+    pin: String,
+    /// The victim's session token.
+    token: String,
+    hashes: Vec<String>,
+}
+
+/// An intake case that is still `submitted`.
+async fn open_case(app: &Router, hash_count: usize) -> Case {
+    let hashes: Vec<String> = (0..hash_count).map(|_| random_hash()).collect();
+    let body = json!({
+        "attestation": {
+            "version": "2026-12-v1",
+            "is_depicted_or_authorized": true,
+            "is_over_18_when_taken": null,
+            "content_is_intimate": true,
+            "shared_without_consent": true,
+            "good_faith": true,
+        },
+        "hashes": hashes,
+    });
+    let (status, _, c) = call(app, request("POST", "/api/cases", None, Some(body))).await;
+    assert_eq!(status, StatusCode::CREATED, "{c}");
+    let text = |k: &str| c[k].as_str().unwrap().to_string();
+    let (number, pin) = (text("case_number"), text("recovery_pin"));
+    let body = json!({ "case_number": number, "recovery_pin": pin });
+    let (_, _, s) = call(
+        app,
+        request("POST", "/api/auth/case-session", None, Some(body)),
+    )
+    .await;
+    Case {
+        id: text("case_id").parse().unwrap(),
+        number,
+        pin,
+        token: s["access_token"].as_str().unwrap().to_string(),
+        hashes,
+    }
+}
+
+async fn as_victim(app: &Router, case: &Case, method: &str, path: &str, body: Option<Value>) {
+    let (status, _, answer) = call(app, request(method, path, Some(&case.token), body)).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {answer}");
+}
+
+/// An intake case waiting for review.
+async fn pending_case(app: &Router, hash_count: usize) -> Case {
+    let case = open_case(app, hash_count).await;
+    as_victim(app, &case, "POST", "/api/cases/me/submit", None).await;
+    case
+}
+
+fn complaint() -> Value {
+    json!({
+        "category": "sextortion",
+        "sub_category": "demanded gift cards",
+        "incident_at": "2026-12-20T16:00:00Z",
+        "delay_reason": "DELAYWORDS",
+        "location": { "state": "STATEWORDS", "district": "Mysuru", "police_station": null },
+        "platforms": [{ "platform_name": "Instagram", "profile_or_post_urls": ["https://example.com/p/1"] }],
+        "narrative": "He sent a धमकी 😟",
+        "suspect": { "name": null, "handles": ["@SUSPECTWORDS"], "phone": null, "email": null, "notes": null },
+        "anonymous": false,
+    })
+}
+
+async fn status_of(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status::text FROM cases WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// (actor_type, actor_id, action, details) of a case, oldest first.
+async fn audit_rows(pool: &PgPool, id: Uuid) -> Vec<(String, Option<String>, String, Value)> {
+    sqlx::query_as(
+        "SELECT actor_type, actor_id, action, details FROM audit_logs WHERE case_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// Everything waiting in the queue: (event, case, hash), sorted by hash.
+async fn drain(queue: &Queue) -> Vec<(Event, Uuid, String)> {
+    let mut jobs = Vec::new();
+    while let Some(job) = queue.pop().await.unwrap() {
+        jobs.push((job.payload.event, job.payload.case_id, job.payload.hash));
+    }
+    jobs.sort_by(|a, b| a.2.cmp(&b.2));
+    jobs
+}
+
+fn jobs_for(event: Event, case: &Case) -> Vec<(Event, Uuid, String)> {
+    let mut hashes = case.hashes.clone();
+    hashes.sort();
+    hashes.into_iter().map(|h| (event, case.id, h)).collect()
+}
+
+// ---------- sign-in ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_reviewer_key_gives_a_15_minute_session() {
+    let (state, router) = setup().await;
+    let id = format!("Asha.{}", Uuid::new_v4().simple());
+    let (status, headers, body) = sign_in(&router, &id, REVIEWER_KEY).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(body["expires_in"], 900);
+    let id = id.to_lowercase();
+    assert_eq!(body["reviewer_id"], id);
+
+    let token = body["access_token"].as_str().unwrap();
+    let now = Utc::now().timestamp();
+    let claims = reviewer::verify(&state.auth.reviewer_jwt_key, token, now).unwrap();
+    assert_eq!(claims.aud, "unseen-reviewer");
+    assert_eq!(claims.sub, id);
+    assert_eq!(claims.scope, ["review:read", "review:write"]);
+    assert_eq!(claims.exp - claims.iat, 900);
+
+    let (action, details): (String, Value) =
+        sqlx::query_as("SELECT action, details FROM audit_logs WHERE actor_id = $1")
+            .bind(&id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(action, "reviewer.session_started");
+    assert_eq!(details["jti"], claims.jti.to_string());
+    assert!(!details.to_string().contains(REVIEWER_KEY));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_wrong_key_or_name_is_refused() {
+    let (_, router) = setup().await;
+    let other = "a7".repeat(31) + "b8";
+    for (id, key) in [("asha", other.as_str()), ("asha", ""), ("not ok!", "short")] {
+        let (status, _, body) = sign_in(&router, id, key).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{id} {body}");
+        assert_eq!(body["code"], "unauthorized");
+        assert!(body["access_token"].is_null());
+    }
+    for id in ["", "two words", &"x".repeat(65)] {
+        let (status, _, body) = sign_in(&router, id, REVIEWER_KEY).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn reviewer_sign_in_is_limited_to_5_a_minute_per_address() {
+    let (_, router) = setup().await;
+    let body = json!({ "reviewer_id": "asha", "reviewer_key": "wrong" });
+    let mut statuses = Vec::new();
+    for _ in 0..6 {
+        let mut req = request(
+            "POST",
+            "/api/auth/reviewer-session",
+            None,
+            Some(body.clone()),
+        );
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 77], 5555))));
+        statuses.push(router.clone().oneshot(req).await.unwrap().status());
+    }
+    assert_eq!(statuses[..5], [StatusCode::UNAUTHORIZED; 5]);
+    assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
+}
+
+// ---------- isolation ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn review_routes_refuse_everything_but_a_reviewer_session() {
+    let (state, router) = setup().await;
+    let case = pending_case(&router, 1).await;
+    let key = &state.auth.reviewer_jwt_key;
+    let now = Utc::now().timestamp();
+    let claims = reviewer::new_claims("asha", now);
+    let mut wrong_audience = claims.clone();
+    wrong_audience.aud = session::AUDIENCE.into();
+    let tokens = [
+        None,
+        Some(case.token.clone()), // a real victim session
+        Some("junk".into()),
+        Some(REVIEWER_KEY.into()), // the key itself is not a token
+        Some(reviewer::sign(&ReviewerJwtKey::generate(), &claims)),
+        Some(reviewer::sign(key, &wrong_audience)),
+        Some(reviewer::sign(
+            key,
+            &reviewer::new_claims("asha", now - 900),
+        )),
+    ];
+    let one = format!("{QUEUE}/{}", case.number);
+    let decision = format!("{one}/decision");
+    for token in &tokens {
+        for (method, path, body) in [
+            ("GET", QUEUE, None),
+            ("GET", one.as_str(), None),
+            ("POST", decision.as_str(), Some(approve())),
+        ] {
+            let (status, headers, body) =
+                call(&router, request(method, path, token.as_deref(), body)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: {body}");
+            assert_eq!(body["code"], "invalid_token");
+            assert!(headers.contains_key(header::WWW_AUTHENTICATE));
+        }
+    }
+    assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+    assert_eq!(state.queue.sizes().await.unwrap().pending, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn case_routes_refuse_a_reviewer_session() {
+    let (_, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    for (method, path) in [
+        ("GET", "/api/cases/me"),
+        ("GET", "/api/cases/me/status"),
+        ("GET", "/api/cases/me/complaint"),
+        ("GET", "/api/cases/me/dossier"),
+        ("POST", "/api/cases/me/submit"),
+        ("POST", "/api/cases/me/withdraw"),
+        ("POST", "/api/cases/me/pin"),
+    ] {
+        let (status, _, body) = call(&router, request(method, path, Some(&token), None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(body["code"], "invalid_token");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_read_only_reviewer_can_look_but_not_decide() {
+    let (state, router) = setup().await;
+    let case = pending_case(&router, 1).await;
+    let mut claims = reviewer::new_claims("asha", Utc::now().timestamp());
+    claims.scope = vec![SCOPE_READ.into()];
+    let token = reviewer::sign(&state.auth.reviewer_jwt_key, &claims);
+    let (status, _, _) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = decide(&router, &token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "insufficient_scope");
+    assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+
+    claims.scope = vec![];
+    let token = reviewer::sign(&state.auth.reviewer_jwt_key, &claims);
+    let (status, _, _) = get(&router, &token, QUEUE).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// ---------- the queue ----------
+
+/// Every case with this status, page by page.
+async fn walk(app: &Router, token: &str, status: &str, limit: usize) -> Vec<Value> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut path = format!("{QUEUE}?status={status}&limit={limit}");
+        if let Some(c) = &cursor {
+            path += &format!("&cursor={c}");
+        }
+        let (code, headers, page) = get(app, token, &path).await;
+        assert_eq!(code, StatusCode::OK, "{page}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let cases = page["cases"].as_array().unwrap();
+        assert!(cases.len() <= limit);
+        all.extend(cases.iter().cloned());
+        cursor = page["next_cursor"].as_str().map(String::from);
+        if cursor.is_none() {
+            return all;
+        }
+        assert_eq!(cases.len(), limit, "only the last page may be short");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_queue_lists_waiting_cases_oldest_first_without_secrets() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let first = pending_case(&router, 3).await;
+    as_victim(
+        &router,
+        &first,
+        "PUT",
+        "/api/cases/me/complaint",
+        Some(complaint()),
+    )
+    .await;
+    let second = pending_case(&router, 1).await;
+    let third = pending_case(&router, 1).await;
+    // Same moment for two of them: the cursor must neither skip nor repeat one.
+    sqlx::query(
+        "UPDATE cases SET status_changed_at = (SELECT status_changed_at FROM cases WHERE id = $1) WHERE id = $2",
+    )
+    .bind(second.id)
+    .bind(third.id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let not_sent = open_case(&router, 1).await;
+
+    // Other tests share the database, so only look at our own cases.
+    let all = walk(&router, &token, "pending_review", 2).await;
+    let at = |number: &str| -> Vec<usize> {
+        (0..all.len())
+            .filter(|i| all[*i]["case_number"] == number)
+            .collect()
+    };
+    let (a, b, c) = (at(&first.number), at(&second.number), at(&third.number));
+    assert_eq!((a.len(), b.len(), c.len()), (1, 1, 1), "each exactly once");
+    assert!(a[0] < b[0] && a[0] < c[0], "longest waiting first");
+    assert!(at(&not_sent.number).is_empty(), "not sent for review yet");
+
+    let item = &all[a[0]];
+    assert_eq!(item["status"], "pending_review");
+    assert_eq!(item["hash_count"], 3);
+    assert_eq!(item["has_complaint"], true);
+    assert_eq!(all[b[0]]["has_complaint"], false);
+    assert_eq!(item["attestation"]["version"], "2026-12-v1");
+    assert_eq!(item["attestation"]["is_over_18_when_taken"], Value::Null);
+    assert_eq!(item["attestation"]["good_faith"], true);
+    assert!(item["created_at"].is_string() && item["status_changed_at"].is_string());
+    let text = item.to_string();
+    for secret in [&first.hashes[0], &first.pin, "pin", "धमकी"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn bad_queue_queries_are_refused() {
+    let (_, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    for query in [
+        "status=submitted",
+        "status=withdrawn",
+        "status=nope",
+        "limit=0",
+        "limit=101",
+        "limit=x",
+        "cursor=nope",
+    ] {
+        let (status, _, body) = get(&router, &token, &format!("{QUEUE}?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(body["code"], "bad_request");
+    }
+    let (status, _, body) = get(&router, &token, QUEUE).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["cases"].as_array().unwrap().len() <= 25);
+}
+
+// ---------- one case ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_case_shows_its_hashes_and_the_complaint_summary_and_the_look_is_logged() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let case = pending_case(&router, 2).await;
+    let path = format!("{QUEUE}/{}", case.number.to_lowercase().replace('-', ""));
+
+    let (status, headers, body) = get(&router, &token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body["case_number"], case.number);
+    assert_eq!(body["hashes"], json!(case.hashes));
+    assert_eq!(body["complaint"], Value::Null);
+    assert_eq!(body["review"], Value::Null);
+
+    as_victim(
+        &router,
+        &case,
+        "PUT",
+        "/api/cases/me/complaint",
+        Some(complaint()),
+    )
+    .await;
+    let (_, _, body) = get(&router, &token, &path).await;
+    let c = &body["complaint"];
+    assert_eq!(c["category"], "sextortion");
+    assert_eq!(c["narrative"], "He sent a धमकी 😟");
+    assert_eq!(c["platforms"][0]["platform_name"], "Instagram");
+    assert_eq!(c["has_suspect_details"], true);
+    let text = body.to_string();
+    for left_out in ["SUSPECTWORDS", "STATEWORDS", "DELAYWORDS", "pin", &case.pin] {
+        assert!(!text.contains(left_out), "{left_out} in {text}");
+    }
+
+    let looks: Vec<_> = audit_rows(&state.pool, case.id)
+        .await
+        .into_iter()
+        .filter(|r| r.2 == "case.review_opened")
+        .collect();
+    assert_eq!(looks.len(), 2);
+    assert_eq!(looks[0].0, "reviewer");
+    assert_eq!(looks[0].1.as_deref(), Some("asha"));
+    assert_eq!(looks[0].3["complaint_shown"], false);
+    assert_eq!(looks[1].3["complaint_shown"], true);
+    assert!(!looks[1].3.to_string().contains("धमकी"));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn cases_not_sent_or_taken_back_are_closed_to_reviewers() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let not_sent = open_case(&router, 1).await;
+    let withdrawn = pending_case(&router, 1).await;
+    as_victim(&router, &withdrawn, "POST", "/api/cases/me/withdraw", None).await;
+    for case in [&not_sent, &withdrawn] {
+        let (status, _, body) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["hashes"].is_null());
+        for body in [approve(), reject()] {
+            let (status, body) = decide(&router, &token, &case.number, body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        }
+    }
+    for number in ["UNS-0000-0000-0000", "nonsense"] {
+        let (status, _, _) = get(&router, &token, &format!("{QUEUE}/{number}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = decide(&router, &token, number, approve()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(state.queue.sizes().await.unwrap().pending, 0);
+}
+
+// ---------- decisions ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn approving_queues_hash_added_for_every_hash() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let case = pending_case(&router, 3).await;
+    assert_eq!(state.queue.sizes().await.unwrap().pending, 0);
+
+    let (status, body) = decide(&router, &token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "approved");
+    assert_eq!(body["reviewed_by"], "asha");
+    assert_eq!(body["webhooks_queued"], 3);
+    assert_eq!(drain(&state.queue).await, jobs_for(Event::HashAdded, &case));
+    let log = state.queue.delivery_log(case.id).await.unwrap();
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|e| e.stage == Stage::Queued));
+
+    let decisions: Vec<_> = audit_rows(&state.pool, case.id)
+        .await
+        .into_iter()
+        .filter(|r| r.0 == "reviewer")
+        .collect();
+    assert_eq!(
+        decisions,
+        [(
+            "reviewer".to_string(),
+            Some("asha".to_string()),
+            "case.status_changed".to_string(),
+            json!({ "kind": "intake", "from": "pending_review", "to": "approved" }),
+        )]
+    );
+    assert_eq!(audit::verify_chain(&state.pool).await.unwrap(), None);
+
+    let (_, _, shown) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
+    assert_eq!(shown["review"]["reviewed_by"], "asha");
+    assert_eq!(shown["review"]["reviewed_at"], body["reviewed_at"]);
+    assert_eq!(shown["review"]["reason"], Value::Null);
+    let approved = walk(&router, &token, "approved", 100).await;
+    assert!(approved.iter().any(|c| c["case_number"] == case.number));
+
+    // The person sees it, and withdrawing now unblocks every hash.
+    let (_, _, mine) = get(&router, &case.token, "/api/cases/me/status").await;
+    assert_eq!(mine["status"], "approved");
+    as_victim(&router, &case, "POST", "/api/cases/me/withdraw", None).await;
+    assert_eq!(
+        drain(&state.queue).await,
+        jobs_for(Event::HashRemoved, &case)
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn rejecting_needs_a_reason_and_queues_nothing() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let case = pending_case(&router, 2).await;
+
+    for body in [
+        json!({ "decision": "reject" }),
+        json!({ "decision": "reject", "reason": "   " }),
+        json!({ "decision": "maybe", "reason": "x" }),
+    ] {
+        let (status, body) = decide(&router, &token, &case.number, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+
+    let (status, body) = decide(&router, &token, &case.number, reject()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "rejected");
+    assert_eq!(body["webhooks_queued"], 0);
+    assert!(drain(&state.queue).await.is_empty());
+    assert!(state.queue.delivery_log(case.id).await.unwrap().is_empty());
+
+    let (_, _, shown) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
+    assert_eq!(shown["review"]["reason"], reject()["reason"]);
+    let rows = audit_rows(&state.pool, case.id).await;
+    let last = rows.iter().rfind(|r| r.2 == "case.status_changed").unwrap();
+    assert_eq!(last.1.as_deref(), Some("asha"));
+    assert_eq!(last.3["to"], "rejected");
+
+    // Final: no second thoughts.
+    let (status, _) = decide(&router, &token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(drain(&state.queue).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn of_two_reviewers_at_once_the_second_gets_409() {
+    let (state, router) = setup().await;
+    let asha = reviewer(&router, "asha").await;
+    let ben = reviewer(&router, "ben").await;
+    for round in 0..8 {
+        let case = pending_case(&router, 2).await;
+        let ((a, a_body), (b, b_body)) = tokio::join!(
+            decide(&router, &asha, &case.number, approve()),
+            decide(&router, &ben, &case.number, reject()),
+        );
+        let mut statuses = [a.as_u16(), b.as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 409], "round {round}: {a_body} {b_body}");
+        let (winner, status, loser) = if a == StatusCode::OK {
+            ("asha", "approved", b_body)
+        } else {
+            ("ben", "rejected", a_body)
+        };
+        assert_eq!(loser["code"], "conflict");
+
+        // Only the winner's decision is stored, logged and sent.
+        let (stored, by): (String, String) =
+            sqlx::query_as("SELECT status::text, reviewed_by FROM cases WHERE id = $1")
+                .bind(case.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!((stored.as_str(), by.as_str()), (status, winner));
+        let logged = audit_rows(&state.pool, case.id).await;
+        assert_eq!(logged.iter().filter(|r| r.0 == "reviewer").count(), 1);
+        let expected = if status == "approved" {
+            jobs_for(Event::HashAdded, &case)
+        } else {
+            vec![]
+        };
+        assert_eq!(drain(&state.queue).await, expected, "round {round}");
+    }
+}
+
+/// Forwards connections to the real Redis until it is stopped.
+async fn redis_proxy() -> (String, JoinHandle<()>) {
+    let url = redis_url();
+    let target = url.trim_start_matches("redis://").trim_end_matches('/');
+    let target = target.to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        // Dropped with the task, which closes every connection.
+        let mut open = tokio::task::JoinSet::new();
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let target = target.clone();
+            open.spawn(async move {
+                let mut outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+    (format!("redis://{addr}"), task)
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn if_redis_is_down_an_approval_changes_nothing() {
+    let (redis, proxy) = redis_proxy().await;
+    let state = state_with(&redis, DemoLinks::default()).await;
+    let router = app(state.clone());
+    let token = reviewer(&router, "asha").await;
+    let approved = pending_case(&router, 10).await;
+    let rejected = pending_case(&router, 1).await;
+    proxy.abort();
+    let _ = proxy.await;
+
+    let started = Instant::now();
+    let (status, body) = decide(&router, &token, &approved.number, approve()).await;
+    let took = started.elapsed();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "queue_unavailable");
+    println!("503 after {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+
+    let (stored, by): (String, Option<String>) =
+        sqlx::query_as("SELECT status::text, reviewed_by FROM cases WHERE id = $1")
+            .bind(approved.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!((stored.as_str(), by), ("pending_review", None));
+    let logged = audit_rows(&state.pool, approved.id).await;
+    assert!(logged.iter().all(|r| r.0 != "reviewer"), "{logged:?}");
+
+    // A rejection tells no platform, so it doesn't need Redis.
+    let (status, body) = decide(&router, &token, &rejected.number, reject()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ---------- all the way to the platform ----------
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_public_upload_check_never_reveals_an_approved_case() {
+    // A platform that blocks whatever case it is told to.
+    let platform = mock_platform::app_with_handle(mock_platform::Config {
+        secret: b"unused".to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (router, handle) = platform;
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let demo = DemoLinks {
+        platform_url: Some(base.clone()),
+        ..Default::default()
+    };
+    let state = state_with(&redis_url(), demo).await;
+    let router = app(state.clone());
+    let token = reviewer(&router, "asha").await;
+
+    let case = pending_case(&router, 1).await;
+    decide(&router, &token, &case.number, approve()).await;
+    let demo_hash = random_hash();
+    let (_, _, sandbox) = call(
+        &router,
+        request(
+            "POST",
+            "/api/hashes",
+            None,
+            Some(json!({ "hash": demo_hash })),
+        ),
+    )
+    .await;
+    let sandbox_id: Uuid = sandbox["case_id"].as_str().unwrap().parse().unwrap();
+    let entry = |case_id, hash: &str| mock_platform::BlockedEntry {
+        case_id,
+        hash: hash.into(),
+        added_at: Utc::now(),
+    };
+    assert_eq!(
+        handle.restore([
+            entry(case.id, &case.hashes[0]),
+            entry(sandbox_id, &demo_hash)
+        ]),
+        2
+    );
+
+    let body = json!({ "hashes": [case.hashes[0], demo_hash] });
+    let (status, _, body) = call(
+        &router,
+        request("POST", "/api/demo/upload-check", None, Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let real = &body["results"][0];
+    assert_eq!(real["blocked"], false);
+    assert_eq!(
+        (&real["case_id"], &real["distance"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(body["results"][1]["blocked"], true, "the demo still works");
+    drain(&state.queue).await;
+}

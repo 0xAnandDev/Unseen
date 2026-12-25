@@ -41,12 +41,13 @@ pub enum ErrorCode {
     UnsupportedMediaType,
     /// 413: the body is larger than the API accepts (32 KiB).
     PayloadTooLarge,
-    /// 401: wrong case number or recovery PIN (deliberately the same answer).
+    /// 401: wrong case number or recovery PIN (deliberately the same answer), or a wrong
+    /// reviewer key.
     Unauthorized,
-    /// 401: the case session token is missing, malformed, expired or no longer valid
+    /// 401: the session token (case or reviewer) is missing, malformed, expired or no longer valid
     /// (for example after a PIN change). Sign in again.
     InvalidToken,
-    /// 403: the case session token doesn't carry the scope this needs.
+    /// 403: the session token doesn't carry the scope this needs.
     InsufficientScope,
     /// 404: no such thing, or a wrong key (deliberately the same answer).
     NotFound,
@@ -72,11 +73,11 @@ pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
 
-    /// Wrong case number or PIN (HTTP 401, `unauthorized`).
+    /// Wrong case number or PIN, or a wrong reviewer key (HTTP 401, `unauthorized`).
     #[error("{0}")]
     Unauthorized(String),
 
-    /// No usable case session token (HTTP 401, `invalid_token`, with `WWW-Authenticate`).
+    /// No usable session token (HTTP 401, `invalid_token`, with `WWW-Authenticate`).
     #[error("{0}")]
     InvalidToken(String),
 
@@ -180,16 +181,14 @@ impl IntoResponse for ApiError {
             ApiError::InvalidToken(_) => {
                 res.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
-                    HeaderValue::from_static(
-                        r#"Bearer realm="unseen-case", error="invalid_token""#,
-                    ),
+                    HeaderValue::from_static(r#"Bearer realm="unseen", error="invalid_token""#),
                 );
             }
             ApiError::InsufficientScope(_) => {
                 res.headers_mut().insert(
                     header::WWW_AUTHENTICATE,
                     HeaderValue::from_static(
-                        r#"Bearer realm="unseen-case", error="insufficient_scope""#,
+                        r#"Bearer realm="unseen", error="insufficient_scope""#,
                     ),
                 );
             }
