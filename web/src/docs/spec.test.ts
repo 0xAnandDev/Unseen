@@ -9,7 +9,7 @@ describe("OpenAPI helpers", () => {
     const spec = await load();
     const all = endpoints(spec);
     expect(all.length).toBeGreaterThanOrEqual(14);
-    expect(groupByTag(spec, all).map((g) => g.name)).toEqual(["sandbox", "cases", "service"]);
+    expect(groupByTag(spec, all).map((g) => g.name)).toEqual(['sandbox', 'cases', 'review', 'service']);
   });
 
   it("builds request examples from the schemas", async () => {
