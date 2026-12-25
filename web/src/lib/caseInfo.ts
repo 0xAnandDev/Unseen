@@ -83,3 +83,19 @@ export function describeStatus(status: string): StatusInfo {
 
 export const canSubmit = (status: string) => status === "submitted";
 export const canWithdraw = (status: string) => ["submitted", "pending_review", "approved"].includes(status);
+
+/** The text file a person can save. Windows line ends, so Notepad shows it properly everywhere. */
+export function recoveryKeyText(caseNumber: string, pin: string, caseUrl: string): string {
+  return [
+    "UNSEEN RECOVERY KEY",
+    "",
+    `Case number:  ${caseNumber}`,
+    `Recovery PIN: ${pin}`,
+    "",
+    `Check or withdraw your case: ${caseUrl}`,
+    "",
+    "Keep this file private. Anyone who has it can open your case.",
+    "Unseen can't show this PIN again or reset it.",
+    "",
+  ].join("\r\n");
+}

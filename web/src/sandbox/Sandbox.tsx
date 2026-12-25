@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 import { useState, type ReactNode } from "react";
 import { panelId, tabId, Tabs, type TabDef } from "../components/Tabs";
-import { useHealth } from "../health";
+import { NetworkOnly } from "../components/OfflineState";
 import { useObjectUrl } from "../hooks";
 import { searchHash, submitHash, type SearchResult, type Submitted } from "../lib/api";
 import { hashImageFile, type HashedImage } from "../lib/hashImage";
@@ -22,14 +22,14 @@ const TABS: TabDef<TabKey>[] = [
   { id: "compare", label: "Compare offline" },
 ];
 const BASE_ID = "sandbox";
+const OFFLINE_HINT = "Fingerprint & protect and Compare offline still make fingerprints without a connection.";
 
 /**
- * The live demo. Every panel stays mounted (inactive ones are hidden), so the picked
+ * The live demo's four tabs, shown on /sandbox. Every panel stays mounted (inactive ones are hidden), so the picked
  * photo, a new case and a running webhook timeline survive switching tabs.
  * The logic and API calls are the same as the previous single-page app.
  */
 export function Sandbox() {
-  const { online, apiUp } = useHealth();
   const [tab, setTab] = useState<TabKey>("protect");
 
   const [file, setFile] = useState<File | null>(null);
@@ -101,27 +101,6 @@ export function Sandbox() {
 
   return (
     <>
-      <div className="sandbox-head">
-        <div>
-          <div className="eyebrow">Live sandbox</div>
-          <h2 className="h2">Try it with a test image</h2>
-          <p className="lede">
-            Everything below talks to the real API. Use test images only, never a real intimate image. Sandbox cases
-            expire automatically.
-          </p>
-        </div>
-        <div className="status-pills" role="status">
-          <span className={`pill ${online ? "ok" : "warn"}`}>
-            <i aria-hidden="true" />
-            {online ? "Online" : "Offline: hashing still works"}
-          </span>
-          <span className={`pill ${apiUp ? "ok" : apiUp === null ? "" : "bad"}`}>
-            <i aria-hidden="true" />
-            {apiUp === null ? "Checking API…" : apiUp ? "API connected" : "API not reachable"}
-          </span>
-        </div>
-      </div>
-
       <Tabs base={BASE_ID} label="Sandbox" tabs={TABS} active={tab} onChange={setTab} />
 
       {panel(
@@ -277,11 +256,13 @@ export function Sandbox() {
         </div>,
       )}
 
-      {panel("pipeline", <DemoPanel photo={hashed ? file : null} />)}
+      {panel("pipeline", <NetworkOnly hint={OFFLINE_HINT}><DemoPanel photo={hashed ? file : null} /></NetworkOnly>)}
 
       {panel(
         "withdraw",
-        <Withdraw initialCase={submitted} onWithdrawn={(id) => submitted?.case_id === id && setSubmitted(null)} />,
+        <NetworkOnly hint={OFFLINE_HINT}>
+          <Withdraw initialCase={submitted} onWithdrawn={(id) => submitted?.case_id === id && setSubmitted(null)} />
+        </NetworkOnly>,
       )}
 
       {panel("compare", <Compare />)}

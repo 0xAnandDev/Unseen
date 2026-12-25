@@ -28,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # hashing, demo timeline, /docs reader, API client and case helpers (32 tests)
+npm test         # hashing, demo timeline, /docs reader, API client and case helpers (33 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -36,6 +36,8 @@ If the sandbox says **API not reachable**, Terminal 1 isn't running or stopped
 with an error.
 
 ## What to try
+
+Open `/sandbox`.
 
 1. Pick a photo. The fingerprint appears with how long it took (tens of ms)
    and "Photo bytes uploaded: 0". Open **What leaves your device** to see the
@@ -53,8 +55,9 @@ with an error.
 
 | Route | What it is |
 |---|---|
-| `/` | Landing page with the live sandbox (fingerprint and protect, see it work, withdraw, compare offline) |
-| `/intake` | File a case: fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN |
+| `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
+| `/sandbox` | The live demo, in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
+| `/intake` | File a case: agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
 | `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
 | `/privacy` | The zero-image, zero-PII policy in plain English |
@@ -64,6 +67,10 @@ The 15-minute case session token lives **in memory only** (`src/case/CaseSession
 never in localStorage, sessionStorage or a cookie. Reloading or closing the tab
 signs out. A new PIN also stays in memory until the person says they saved it, and
 the browser asks before the tab is closed with an unsaved one.
+
+Without a connection, `/docs`, `/intake`, `/case` and the sandbox tabs that need the
+API show `OfflineState.tsx` instead. Anything already typed or picked is kept, and
+fingerprinting and comparing in `/sandbox` keep working.
 
 On Cloudflare Pages there is deliberately **no top-level `404.html`**: without
 one, Pages serves `index.html` for unknown paths (SPA mode) and the app shows
@@ -78,11 +85,13 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers and a case's number and PIN (or ID and key). |
 | `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
-| `src/pages/` | `Home`, `Intake`, `Case`, `Docs`, `Privacy`, `NotFound`. |
-| `src/case/` | The case pages' parts: `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `PinCard.tsx`. |
+| `src/pages/` | `Home`, `Intake`, `Case`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
+| `src/case/` | The case pages' parts: `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `PinCard.tsx`. |
 | `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
 | `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
-| `src/components/` | Logo, nav, footer, accordion, tabs, hero backdrop, reveal animation. |
+| `src/components/` | Logo, nav, footer, social button, offline state, accordion, tabs, hero backdrop, reveal animation. |
+| `src/contact.ts` | The author's profile links shown in the footer. |
+| `src/assets/hero-unseen.webp` | The landing page's hero picture. Optional: without it, `HeroBackdrop.tsx` draws the eclipse texture instead. |
 | `src/styles/tokens.css` | Colour, type and spacing tokens (monochrome: `#FFFFFF`, `#F5F5F4`, `#141414`). |
 | `src/lib/pdq.test.ts` | Tests, including one that the hash equals Meta's reference PDQ code exactly. |
 | `vite.config.ts` | Dev server on port 5173 that forwards `/api` and `/health` to the API. |

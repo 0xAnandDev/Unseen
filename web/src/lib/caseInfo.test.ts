@@ -6,6 +6,7 @@ import {
   formatCountdown,
   normalizeCaseNumber,
   normalizePin,
+  recoveryKeyText,
 } from "./caseInfo";
 
 describe("typed codes", () => {
@@ -52,5 +53,16 @@ describe("status", () => {
     expect(describeStatus("pending_review").label).toBe("Pending review");
     expect(describeStatus("on_hold").label).toBe("on hold");
     expect(describeStatus("constructor").label).toBe("constructor");
+  });
+});
+
+describe("recovery key file", () => {
+  it("holds a case number and PIN that sign-in accepts", () => {
+    const text = recoveryKeyText("UNS-7K4Q-9M2X-ZP3D", "ABCD-EFGH-JKMN-PQRS", "https://example.test/case");
+    const lines = text.split("\r\n");
+    const value = (label: string) => lines.find((l) => l.startsWith(label))!.slice(label.length);
+    expect(normalizeCaseNumber(value("Case number:"))).toBe("UNS-7K4Q-9M2X-ZP3D");
+    expect(normalizePin(value("Recovery PIN:"))).toBe("ABCD-EFGH-JKMN-PQRS");
+    expect(text).toContain("https://example.test/case");
   });
 });

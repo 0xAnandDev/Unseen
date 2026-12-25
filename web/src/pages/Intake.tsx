@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { errorText, useCaseSession } from "../case/CaseSession";
+import { BeforeYouBegin } from "../case/BeforeYouBegin";
 import { PinCard } from "../case/PinCard";
 import { HelplineStrip } from "../components/HelplineStrip";
+import { NetworkOnly } from "../components/OfflineState";
 import { Reveal } from "../components/Reveal";
 import {
   ATTESTATION_VERSION,
@@ -35,6 +37,15 @@ export default function Intake() {
     "Open a case without uploading anything. Your images are fingerprinted on your device and only the fingerprints are sent.",
   );
   const { oneTimePin } = useCaseSession();
+  // Asked on every visit. Kept in memory like everything else on this page.
+  const [agreed, setAgreed] = useState(false);
+  const section = useRef<HTMLElement>(null);
+  // The button that was pressed is gone, so move focus and view to the form.
+  useEffect(() => {
+    if (!agreed) return;
+    section.current?.focus({ preventScroll: true });
+    section.current?.scrollIntoView({ block: "start" });
+  }, [agreed]);
   return (
     <>
       <header className="page-head">
@@ -50,8 +61,16 @@ export default function Intake() {
         </div>
       </header>
       <HelplineStrip />
-      <section className="section band case-section">
-        <div className="container narrow">{oneTimePin ? <Opened /> : <IntakeForm />}</div>
+      <section className="section band case-section" ref={section} tabIndex={-1} aria-label="File a case">
+        <div className="container narrow">
+          {oneTimePin ? (
+            <Opened />
+          ) : (
+            <NetworkOnly>
+              {agreed ? <IntakeForm /> : <BeforeYouBegin onAgree={() => setAgreed(true)} />}
+            </NetworkOnly>
+          )}
+        </div>
       </section>
     </>
   );

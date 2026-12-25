@@ -1,14 +1,13 @@
 import { motion } from "motion/react";
-import { Link } from "react-router";
+import { Link, Navigate, useLocation } from "react-router";
 import { Accordion } from "../components/Accordion";
 import { CountUp } from "../components/CountUp";
 import { HelplineStrip } from "../components/HelplineStrip";
 import { HeroBackdrop } from "../components/HeroBackdrop";
-import { ArrowDown, ArrowRight, CheckIcon, DeviceIcon, HashIcon, ShieldIcon } from "../components/Icons";
+import { ArrowDown, ArrowRight, CaseIcon, CheckIcon, DeviceIcon, HashIcon, ShieldIcon } from "../components/Icons";
 import { Reveal } from "../components/Reveal";
 import { usePageMeta } from "../meta";
 import { EASE } from "../motion";
-import { Sandbox } from "../sandbox/Sandbox";
 
 const heroItem = {
   hidden: { opacity: 0, y: 24 },
@@ -30,6 +29,23 @@ const STEPS = [
     icon: <ShieldIcon />,
     title: "Platforms block matching uploads",
     body: "Partner platforms receive the hash through signed webhooks and refuse uploads whose fingerprint is close to it, even after resizing or re-saving.",
+  },
+];
+
+const ACTIONS = [
+  {
+    to: "/intake",
+    icon: <ShieldIcon />,
+    title: "Protect an image & file a case",
+    body: "Zero-upload perceptual hashing, good-faith attestation, and anonymous recovery PIN.",
+    cta: "File a case",
+  },
+  {
+    to: "/case",
+    icon: <CaseIcon />,
+    title: "Manage or track a case",
+    body: "Check status, submit for review, rotate your PIN, or withdraw anytime.",
+    cta: "Check a case",
   },
 ];
 
@@ -71,8 +87,8 @@ const FAQ = [
     a: (
       <p>
         Resizing, re-saving as JPEG, brightness and colour changes, black and white and light blur all still match.
-        Crops, mirroring and rotation change the fingerprint too much and usually don't. The sandbox shows both cases on
-        purpose.
+        Crops, mirroring and rotation change the fingerprint too much and usually don't. The{" "}
+        <Link className="text-link" to="/sandbox">sandbox</Link> shows both cases on purpose.
       </p>
     ),
   },
@@ -81,8 +97,8 @@ const FAQ = [
     a: (
       <p>
         If you filed a case, sign in on the <Link className="text-link" to="/case">Check a case</Link> page with your
-        case number and recovery PIN. For a photo you protected in the sandbox, enter its case ID and secret key in the
-        Withdraw tab. The case stops matching and partner platforms are told to stop blocking it.
+        case number and recovery PIN. For a photo you protected in the{" "}
+        <Link className="text-link" to="/sandbox">sandbox</Link>, enter its case ID and secret key in the Withdraw tab. The case stops matching and partner platforms are told to stop blocking it.
       </p>
     ),
   },
@@ -100,16 +116,20 @@ const FAQ = [
 ];
 
 export default function Home() {
+  const { hash } = useLocation();
   usePageMeta(
     "Unseen: protect an image without ever sharing it",
     "Zero-upload protection against non-consensual intimate image sharing. Your browser makes a fingerprint of the photo; only the fingerprint is sent.",
   );
 
+  // The sandbox used to be a section here. Keep old links to it working.
+  if (hash === "#sandbox") return <Navigate to="/sandbox" replace />;
+
   return (
     <>
       {/* ---------- Hero ---------- */}
-      <section className="hero on-dark" data-hero>
-        <HeroBackdrop />
+      <section className="hero hero-home on-dark" data-hero>
+        <HeroBackdrop photo />
         <motion.div
           className="container hero-content"
           initial="hidden"
@@ -127,13 +147,18 @@ export default function Home() {
             block copies of an image they never see.
           </motion.p>
           <motion.div variants={heroItem} className="row">
-            <Link to="/#sandbox" className="btn light">
-              Try the live demo
+            <Link to="/intake" className="btn light">
+              Protect an image
             </Link>
-            <Link to="/#how" className="btn glass">
-              How it works
+            <Link to="/sandbox" className="btn glass">
+              Try the live sandbox
             </Link>
           </motion.div>
+          <motion.ul variants={heroItem} className="hero-proof">
+            <li>0 images stored</li>
+            <li>On-device PDQ hashing</li>
+            <li>Anonymous recovery PIN</li>
+          </motion.ul>
         </motion.div>
         <Link to="/#how" className="scroll-cue" aria-label="Scroll to how it works">
           <ArrowDown />
@@ -184,8 +209,8 @@ export default function Home() {
                 Matching happens on fingerprints alone, so no person and no server ever needs to hold the image.
               </p>
             </div>
-            <Link to="/#sandbox" className="btn primary">
-              Try it now
+            <Link to="/sandbox" className="btn primary">
+              Try the live sandbox
             </Link>
           </Reveal>
           <div className="cards">
@@ -203,12 +228,34 @@ export default function Home() {
         </div>
       </section>
 
-      {/* ---------- Sandbox ---------- */}
-      <section className="section band" id="sandbox">
+      {/* ---------- Take action ---------- */}
+      <section className="section band" id="action">
         <div className="container">
           <Reveal>
-            <Sandbox />
+            <div className="eyebrow">Take action</div>
+            <h2 className="h2">What do you need to do?</h2>
           </Reveal>
+          <div className="actions">
+            {ACTIONS.map((a, i) => (
+              <Reveal key={a.to} delay={i * 0.09}>
+                <Link to={a.to} className={`action-card ${i === 0 ? "dark on-dark" : ""}`}>
+                  <span className="action-icon">{a.icon}</span>
+                  <h3>{a.title}</h3>
+                  <p>{a.body}</p>
+                  <span className="action-go">
+                    {a.cta} <ArrowRight />
+                  </span>
+                </Link>
+              </Reveal>
+            ))}
+          </div>
+          <p className="actions-note">
+            Just exploring? Test the hashing and webhook pipeline in the live{" "}
+            <Link className="text-link" to="/sandbox">
+              sandbox
+            </Link>
+            .
+          </p>
         </div>
       </section>
 
@@ -279,7 +326,7 @@ export default function Home() {
             <h2 className="h2">See it for yourself.</h2>
             <p className="lede">Pick a test image, watch the fingerprint appear, and check that nothing else leaves.</p>
             <div className="row">
-              <Link to="/#sandbox" className="btn primary">
+              <Link to="/sandbox" className="btn primary">
                 Open the sandbox
               </Link>
               <Link to="/docs" className="text-link">

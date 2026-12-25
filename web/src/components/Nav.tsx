@@ -9,12 +9,9 @@ const NAV_H = 72;
 
 const LINKS = [
   { to: "/#how", label: "How it works" },
-  { to: "/#sandbox", label: "Sandbox" },
-  { to: "/#faq", label: "FAQ" },
-  { to: "/intake", label: "File a case" },
   { to: "/case", label: "Check a case" },
+  { to: "/sandbox", label: "Sandbox" },
   { to: "/docs", label: "Docs" },
-  { to: "/privacy", label: "Privacy" },
 ];
 
 /**
@@ -23,7 +20,7 @@ const LINKS = [
  */
 export function Nav() {
   const location = useLocation();
-  const [solid, setSolid] = useState(true);
+  const [solid, setSolid] = useState(() => location.pathname !== "/"); // so the landing page doesn't load with a white flash
   const [open, setOpen] = useState(false);
 
   useLayoutEffect(() => {
@@ -76,8 +73,8 @@ export function Nav() {
         </nav>
         <div className="nav-right">
           <ApiStatus />
-          <Link to="/#sandbox" className="btn nav-cta">
-            Try the demo
+          <Link to="/intake" className="btn nav-cta">
+            File a case
           </Link>
           <button
             type="button"
@@ -101,7 +98,7 @@ export function Nav() {
             exit={{ opacity: 0, y: -8 }}
             transition={{ duration: 0.25, ease: EASE }}
           >
-            {LINKS.map((l) => (
+            {[{ to: "/intake", label: "File a case" }, ...LINKS].map((l) => (
               <Link key={l.to} to={l.to}>
                 {l.label}
               </Link>
