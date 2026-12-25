@@ -11,6 +11,8 @@ const LINKS = [
   { to: "/#how", label: "How it works" },
   { to: "/#sandbox", label: "Sandbox" },
   { to: "/#faq", label: "FAQ" },
+  { to: "/intake", label: "File a case" },
+  { to: "/case", label: "Check a case" },
   { to: "/docs", label: "Docs" },
   { to: "/privacy", label: "Privacy" },
 ];

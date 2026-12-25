@@ -1,0 +1,130 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ApiError, type CaseSessionToken } from "../lib/api";
+
+export interface Session {
+  token: string;
+  /** By this device's clock, in ms. */
+  expiresAt: number;
+}
+
+/** A case number and PIN the API will never show again. */
+export interface OneTimePin {
+  kind: "opened" | "rotated";
+  caseNumber: string;
+  pin: string;
+}
+
+type Ended = "expired" | "refused" | null;
+
+interface CaseSessionValue {
+  session: Session | null;
+  /** Why the last session ended, when it wasn't by signing out. */
+  ended: Ended;
+  start: (token: CaseSessionToken) => void;
+  signOut: () => void;
+  /** Runs a call with the current token. A refused token ends the session. */
+  withToken: <T>(action: (token: string) => Promise<T>) => Promise<T>;
+  /** Kept until the person says they saved it, so changing page or a session ending can't lose it. */
+  oneTimePin: OneTimePin | null;
+  setOneTimePin: (pin: OneTimePin | null) => void;
+}
+
+const CaseSessionContext = createContext<CaseSessionValue | null>(null);
+
+/**
+ * Holds the case session in memory only. It is never written to localStorage,
+ * sessionStorage, a cookie or the URL, so a reload or closing the tab signs out.
+ */
+export function CaseSessionProvider({ children }: { children: ReactNode }) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [ended, setEnded] = useState<Ended>(null);
+  const [oneTimePin, setOneTimePin] = useState<OneTimePin | null>(null);
+  // The newest session, for calls that finish after it changed.
+  const current = useRef<Session | null>(null);
+
+  const replace = useCallback((next: Session | null, why: Ended) => {
+    current.current = next;
+    setSession(next);
+    setEnded(why);
+  }, []);
+
+  const start = useCallback(
+    (t: CaseSessionToken) => replace({ token: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 }, null),
+    [replace],
+  );
+  const signOut = useCallback(() => replace(null, null), [replace]);
+
+  const withToken = useCallback(
+    async <T,>(action: (token: string) => Promise<T>): Promise<T> => {
+      const used = current.current;
+      if (!used) throw new ApiError("Sign in again.", 401, "invalid_token");
+      try {
+        return await action(used.token);
+      } catch (e) {
+        // Only if it is still the same session: a PIN change replaces the token, and
+        // a slower call made with the old one must not sign the person out.
+        if (e instanceof ApiError && e.status === 401 && current.current === used) replace(null, "refused");
+        throw e;
+      }
+    },
+    [replace],
+  );
+
+  // Forget the token when it expires. Checked every second (not one long timer), so a
+  // laptop waking from sleep notices straight away.
+  useEffect(() => {
+    if (!session) return;
+    const check = () => {
+      if (Date.now() >= session.expiresAt && current.current === session) replace(null, "expired");
+    };
+    const timer = setInterval(check, 1000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [session, replace]);
+
+  // Ask before closing or reloading the tab while a PIN hasn't been saved.
+  useEffect(() => {
+    if (!oneTimePin) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [oneTimePin]);
+
+  const value = useMemo(
+    () => ({ session, ended, start, signOut, withToken, oneTimePin, setOneTimePin }),
+    [session, ended, start, signOut, withToken, oneTimePin],
+  );
+  return <CaseSessionContext.Provider value={value}>{children}</CaseSessionContext.Provider>;
+}
+
+export function useCaseSession(): CaseSessionValue {
+  const value = useContext(CaseSessionContext);
+  if (!value) throw new Error("useCaseSession needs a CaseSessionProvider");
+  return value;
+}
+
+/** Seconds left until `until` (ms), updated every second. 0 when there is nothing to wait for. */
+export function useSecondsLeft(until: number | null): number {
+  const left = () => (until === null ? 0 : Math.max(0, Math.ceil((until - Date.now()) / 1000)));
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (until === null) return;
+    const timer = setInterval(() => {
+      tick((n) => n + 1);
+      if (Date.now() >= until) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [until]);
+  return left();
+}
+
+/** An error in words for the case pages, which are not only for developers. */
+export function errorText(e: unknown): string {
+  if (e instanceof ApiError && e.code === "unreachable") {
+    return "We can't reach the server right now. Check your connection and try again.";
+  }
+  return e instanceof Error ? e.message : "Something went wrong. Please try again.";
+}

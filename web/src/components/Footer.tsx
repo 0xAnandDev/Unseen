@@ -18,6 +18,8 @@ export function Footer() {
           <div>
             <h4>Product</h4>
             <ul>
+              <li><Link to="/intake">File a case</Link></li>
+              <li><Link to="/case">Check a case</Link></li>
               <li><Link to="/#how">How it works</Link></li>
               <li><Link to="/#sandbox">Sandbox</Link></li>
               <li><Link to="/#faq">FAQ</Link></li>
