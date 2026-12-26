@@ -4,15 +4,18 @@ import { saveFile } from "../lib/saveFile";
 import { CopyButton } from "../sandbox/CopyButton";
 import { useCaseSession } from "./CaseSession";
 
-/** The case number and PIN, shown until the person confirms they saved them. */
+/**
+ * The case number and PIN, shown until the person confirms they saved them.
+ * `children` are the buttons; without them there is one to hide the card.
+ */
 export function PinCard({ children }: { children?: ReactNode }) {
   const { oneTimePin, setOneTimePin } = useCaseSession();
   const title = useRef<HTMLHeadingElement>(null);
   // Bring a new PIN into view, and have screen readers read the warning.
   useEffect(() => {
     title.current?.focus({ preventScroll: true });
-    title.current?.closest("section")?.scrollIntoView({ block: "center" });
-  }, [oneTimePin]);
+    title.current?.closest(".panel")?.scrollIntoView({ block: "start" });
+  }, [oneTimePin?.pin]);
   if (!oneTimePin) return null;
   const { kind, caseNumber, pin } = oneTimePin;
 
@@ -53,10 +56,11 @@ export function PinCard({ children }: { children?: ReactNode }) {
         it on a shared device.
       </p>
       <div className="row pin-card-actions">
-        {children}
-        <button type="button" className="btn" onClick={() => setOneTimePin(null)}>
-          I've saved them, hide this
-        </button>
+        {children ?? (
+          <button type="button" className="btn" onClick={() => setOneTimePin(null)}>
+            I've saved them, hide this
+          </button>
+        )}
       </div>
     </section>
   );

@@ -1,4 +1,3 @@
-import { Link } from "react-router";
 import { CheckIcon } from "../components/Icons";
 
 const TERMS = [
@@ -8,7 +7,7 @@ const TERMS = [
   },
   {
     title: "Only fingerprints and your answers are sent",
-    body: "We store the fingerprints, the answers you give on the form, and a scrambled copy of your PIN. We don't ask for your name, email or phone number, and we don't store your IP address.",
+    body: "We store the fingerprints, the answers you confirm, any incident details you add (encrypted), and a scrambled copy of your PIN. We don't ask for your name, email or phone number, and we don't store your IP address.",
   },
   {
     title: "Good-faith use only",
@@ -20,22 +19,17 @@ const TERMS = [
   },
 ];
 
-/** The step before the filing form. The good-faith statement itself is still answered in the form. */
-export function BeforeYouBegin({ onAgree }: { onAgree: () => void }) {
+/** What someone agrees to with "Agree & continue". The good-faith statement comes later, in its own step. */
+export function BeforeYouBegin() {
   return (
-    <div className="panel">
-      <div className="step">Before you begin</div>
-      <h2 className="panel-title">Please read this first</h2>
-      <p className="panel-intro">
-        Filing takes a few minutes and you don't need an account. This is what Unseen does, and doesn't do, with what you
-        give it.
-      </p>
+    <section className="intake-terms" aria-labelledby="terms-title">
+      <h3 id="terms-title">What you agree to</h3>
       <ul className="terms">
         {TERMS.map((t) => (
           <li key={t.title}>
             <CheckIcon />
             <div>
-              <h3>{t.title}</h3>
+              <h4>{t.title}</h4>
               <p>{t.body}</p>
             </div>
           </li>
@@ -49,14 +43,6 @@ export function BeforeYouBegin({ onAgree }: { onAgree: () => void }) {
         </a>
         .
       </p>
-      <div className="row terms-actions">
-        <button type="button" className="btn primary" onClick={onAgree}>
-          Agree &amp; Continue
-        </button>
-        <Link to="/privacy" className="text-link">
-          Read the privacy policy
-        </Link>
-      </div>
-    </div>
+    </section>
   );
 }

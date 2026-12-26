@@ -152,7 +152,7 @@ export const MAX_HASHES_PER_CASE = 10;
 export interface Attestation {
   version: string;
   is_depicted_or_authorized: boolean;
-  /** Always true from this site. null = not sure, only in cases opened with 2026-12-v1. */
+  /** Always true from this site. null = not sure, only in old cases (2026-12-v1). */
   is_over_18_when_taken: boolean | null;
   content_is_intimate: boolean;
   /** false = threatened, not (yet) shared. */

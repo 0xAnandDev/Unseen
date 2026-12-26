@@ -57,7 +57,7 @@ Open `/sandbox`.
 |---|---|
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
 | `/sandbox` | Developer and webhook pipeline demo (24-hour test cases, never reviewed or filed), in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
-| `/intake` | File a case: answer the age, country and threat questions (under 18 or "not sure" ends there, with links to the right help and nothing sent), agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
+| `/intake` | File a case in five steps: (1) the age, country and threat questions and the terms (under 18 or "not sure" ends there, with links to the right help and nothing sent), (2) fingerprint 1 to 10 images on the device, (3) what happened, optional, (4) check everything and confirm the good-faith statement, which opens the case, (5) save the case number and one-time PIN (copy them or download a text file), then one button signs in, saves the details and submits. A failed call can be tried again on its own |
 | `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF** |
 | `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review, open one, approve it or reject it with a reason |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
@@ -67,7 +67,10 @@ Open `/sandbox`.
 The 15-minute case session token lives **in memory only** (`src/case/CaseSession.tsx`),
 never in localStorage, sessionStorage or a cookie. Reloading or closing the tab
 signs out. Incident details being typed are kept the same way: they survive the
-session running out, but not a reload or signing out (the site asks first). A new PIN also stays in memory until the person says they saved it, and
+session running out, but not a reload or signing out (the site asks first). Everything entered on
+`/intake` is kept this way too, so leaving the page and coming back finds the same step.
+The steps are **not** in the browser's history: Quick exit can only replace the current
+entry, so each extra one would be a way back to the page. A new PIN also stays in memory until the person says they saved it, and
 the browser asks before the tab is closed with an unsaved one.
 
 The reviewer session (`src/review/ReviewerSession.tsx`) is also in memory only, and
@@ -90,6 +93,7 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/hashImage.ts` | Reads the picked file into pixels with an invisible canvas, then calls `pdq.ts`. |
 | `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers, a case's number and PIN (or ID and key), and the incident details a person saves; for reviewers, their ID, the reviewer key and their decisions. |
 | `src/lib/complaint.ts` | The incident details form: checks, character counts, and turning it into the API's `Complaint`. |
+| `src/lib/intake.ts` | The `/intake` wizard without its screens: the steps, the request that opens a case, and which calls are left after the PIN is saved. |
 | `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status. |
 | `src/lib/attestation.ts` | The good-faith answers in words, for the reviewer console and the printed dossier. |
 | `src/lib/quickExit.ts` | Leaving in a hurry: Esc twice, blank the page, forget everything, replace it with a neutral site. |
@@ -97,7 +101,7 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/review.ts` | Reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
 | `src/pages/` | `Home`, `Intake`, `Case`, `Review`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
-| `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintSection.tsx` (incident details), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |
+| `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (the terms in step 1), `ImagesStep.tsx`, `DetailsStep.tsx`, `CheckStep.tsx` and `KeyStep.tsx` (steps 2 to 5), `useIntakeDraft.ts` (what was entered so far), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintFields.tsx` (the incident details form, shared by both pages), `ComplaintSection.tsx` (the same on `/case`), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |
 | `src/review/` | The reviewer console: `ReviewerSession.tsx` (in-memory session), `ReviewerSignIn.tsx`, `Console.tsx` (queue), `CasePanel.tsx` (one case, approve and reject). |
 | `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
 | `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
