@@ -72,8 +72,10 @@ export default function Privacy() {
               </li>
               <li>
                 <strong>Your answers on the intake form</strong>, if you file a case: the statements you confirm, whether
-                the images were shared, and whether the person was 18 or older. They show that the report was made in
-                good faith.
+                the images were shared, that everyone shown was 18 or older, and whether someone was threatening you when
+                you opened the case. They show that the report was made in good faith. The yes or no about threats is
+                stored without the extra encryption that your incident details get, so that urgent cases can be put
+                first without anyone reading those details.
               </li>
               <li>
                 <strong>Your incident details</strong>, only if you add them to a case: what happened and when, where,
@@ -104,6 +106,21 @@ export default function Privacy() {
                 without being able to tell who you are.
               </li>
             </ul>
+
+            <h2>If someone in the images was under 18</h2>
+            <p>
+              We ask this before you choose any image. If the answer is yes or not sure, we don't open a case: the page
+              shows services made for this instead, and neither your answers nor a fingerprint is sent to us. The country
+              you pick is only used to show the right help, and is never sent.
+            </p>
+
+            <h2>When you leave quickly</h2>
+            <p>
+              <strong>Quick exit</strong>, or pressing Esc twice, on the pages for filing and checking a case clears what
+              the tab holds and opens a weather site (BBC Weather), which isn't told that you came from here. It can't
+              remove Unseen from your browsing history, and it can't hide your visit from monitoring software or from
+              whoever runs your network.
+            </p>
 
             <h2>When you sign in to a case</h2>
             <p>

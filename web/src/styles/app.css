@@ -525,6 +525,18 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
   .docs-mobile-nav select { width: 100%; height: 44px; border-radius: 999px; border: 1px solid var(--line); padding: 0 16px; background: var(--white); }
 }
 
+/* ============ Quick exit (/intake, /case) ============ */
+/* Set just before leaving: nothing of the page may stay on screen while the next one loads. */
+.exiting, .exiting body { background: var(--white); }
+.exiting body > * { display: none !important; }
+.quick-exit { position: fixed; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); z-index: 60; display: flex; flex-direction: row-reverse; align-items: center; gap: 10px; }
+.quick-exit .btn { border-color: var(--white); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18); }
+.quick-exit-hint:not(:empty) { padding: 8px 14px; border-radius: 999px; background: var(--white); border: 1px solid var(--line); font-size: 13px; }
+.safety-note { margin-bottom: 20px; font-size: 14px; color: var(--grey-1); }
+.safety-note summary { cursor: pointer; font-weight: 500; color: var(--ink); }
+.safety-note p { margin-top: 10px; max-width: 68ch; }
+@media print { .quick-exit { display: none; } }
+
 /* ============ Case pages (/intake, /case) ============ */
 .case-section { padding-top: clamp(40px, 6vw, 72px); }
 .narrow { max-width: calc(860px + 2 * var(--pad)); }
@@ -550,6 +562,16 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .choice:hover { border-color: var(--grey-3); }
 .choice:has(input:checked) { border-color: var(--ink); background: var(--stone); color: var(--ink); }
 .choice input { flex: none; width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--ink); cursor: pointer; }
+.safety-country { margin-top: 24px; max-width: 360px; }
+.safety-country label { font-size: 15px; font-weight: 500; color: var(--ink); }
+.safety-country select { height: 48px; padding: 0 14px; font-size: 16px; border-radius: var(--r-input); border: 1px solid var(--line); background: var(--stone); color: var(--ink); }
+.notice ul { margin: 8px 0 0; padding-left: 20px; }
+.notice li + li { margin-top: 4px; }
+.help-list { list-style: none; margin: 24px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.help-list li { padding: 20px 0; border-bottom: 1px solid var(--line); }
+.panel .help-list h3 { font-size: 16px; }
+.help-list p { margin: 4px 0 8px; font-size: 15px; color: var(--grey-1); }
+.help-list a { font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
 .intake-submit { margin-top: 28px; }
 .intake-submit .muted { font-size: 14px; }
 

@@ -28,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier (61 tests)
+npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier, Quick exit, safety questions (71 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -57,7 +57,7 @@ Open `/sandbox`.
 |---|---|
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
 | `/sandbox` | Developer and webhook pipeline demo (24-hour test cases, never reviewed or filed), in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
-| `/intake` | File a case: agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
+| `/intake` | File a case: answer the age, country and threat questions (under 18 or "not sure" ends there, with links to the right help and nothing sent), agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
 | `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF** |
 | `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review, open one, approve it or reject it with a reason |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
@@ -92,14 +92,16 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/complaint.ts` | The incident details form: checks, character counts, and turning it into the API's `Complaint`. |
 | `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status. |
 | `src/lib/attestation.ts` | The good-faith answers in words, for the reviewer console and the printed dossier. |
+| `src/lib/quickExit.ts` | Leaving in a hurry: Esc twice, blank the page, forget everything, replace it with a neutral site. |
+| `src/lib/safety.ts` | The questions before `/intake`, where each answer leads, and the help links per country. Check the links and phone numbers now and then. |
 | `src/lib/review.ts` | Reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
 | `src/pages/` | `Home`, `Intake`, `Case`, `Review`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
-| `src/case/` | The case pages' parts: `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintSection.tsx` (incident details), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |
+| `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintSection.tsx` (incident details), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |
 | `src/review/` | The reviewer console: `ReviewerSession.tsx` (in-memory session), `ReviewerSignIn.tsx`, `Console.tsx` (queue), `CasePanel.tsx` (one case, approve and reject). |
 | `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
 | `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
-| `src/components/` | Logo, nav, footer, social button, offline state, accordion, tabs, hero backdrop, reveal animation. |
+| `src/components/` | Logo, nav, Quick exit button and safety note, footer, social button, offline state, accordion, tabs, hero backdrop, reveal animation. |
 | `src/contact.ts` | The author's profile links shown in the footer. |
 | `src/assets/hero-unseen.webp` | The landing page's hero picture. Optional: without it, `HeroBackdrop.tsx` draws the eclipse texture instead. |
 | `src/styles/tokens.css` | Colour, type and spacing tokens (monochrome: `#FFFFFF`, `#F5F5F4`, `#141414`). |

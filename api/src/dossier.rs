@@ -98,15 +98,18 @@ pub struct EvidenceHash {
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct AttestationRecord {
     /// The wording they were shown.
-    #[schema(example = "2026-12-v1")]
+    #[schema(example = "2027-01-v1")]
     #[sqlx(rename = "attestation_version")]
     pub version: String,
     pub is_depicted_or_authorized: bool,
-    /// `null` = not sure.
+    /// `null` = not sure (only possible with `2026-12-v1`).
     pub is_over_18_when_taken: Option<bool>,
     pub content_is_intimate: bool,
     /// `false` = threatened, not (yet) shared.
     pub shared_without_consent: bool,
+    /// Someone was making threats or demands when the case was opened. `null` = not asked
+    /// (`2026-12-v1`).
+    pub active_threat: Option<bool>,
     pub good_faith: bool,
     pub attested_at: DateTime<Utc>,
 }
@@ -193,7 +196,7 @@ pub async fn my_dossier(
     let attestation: AttestationRecord = sqlx::query_as(
         r#"
         SELECT attestation_version, is_depicted_or_authorized, is_over_18_when_taken,
-               content_is_intimate, shared_without_consent, good_faith, attested_at
+               content_is_intimate, shared_without_consent, active_threat, good_faith, attested_at
         FROM case_attestations WHERE case_id = $1
         "#,
     )

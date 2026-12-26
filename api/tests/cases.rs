@@ -141,15 +141,25 @@ fn random_hash() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
+/// What /intake sends.
 fn attestation() -> Value {
     json!({
-        "version": "2026-12-v1",
+        "version": "2027-01-v1",
         "is_depicted_or_authorized": true,
         "is_over_18_when_taken": true,
         "content_is_intimate": true,
         "shared_without_consent": true,
+        "active_threat": false,
         "good_faith": true,
     })
+}
+
+/// What pages from before 2027-01-v1 send.
+fn old_attestation() -> Value {
+    let mut a = attestation();
+    a["version"] = json!("2026-12-v1");
+    a.as_object_mut().unwrap().remove("active_threat");
+    a
 }
 
 /// Open an intake case; returns the 201 body.
@@ -483,9 +493,8 @@ async fn the_attestation_must_be_confirmed() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "unknown wording");
 
-    // "Not sure" about age and "threatened, not shared" are both accepted.
+    // "Not yet shared" is accepted.
     let mut a = attestation();
-    a["is_over_18_when_taken"] = Value::Null;
     a["shared_without_consent"] = json!(false);
     let (status, _) = call(
         &router,
@@ -496,6 +505,136 @@ async fn the_attestation_must_be_confirmed() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn under_18_or_not_sure_never_becomes_a_case() {
+    let (state, router, _) = setup().await;
+    let mut unanswered = attestation();
+    unanswered
+        .as_object_mut()
+        .unwrap()
+        .remove("is_over_18_when_taken");
+    let mut under = attestation();
+    under["is_over_18_when_taken"] = json!(false);
+    let mut unsure = attestation();
+    unsure["is_over_18_when_taken"] = Value::Null;
+    for a in [under, unsure, unanswered] {
+        let hash = random_hash();
+        let (status, body) = call(
+            &router,
+            post("/api/cases", json!({ "attestation": a, "hashes": [hash] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{a}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("takeitdown.ncmec.org"),
+            "{body}"
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM hashes WHERE hash_hex = $1")
+            .bind(&hash)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "the fingerprint isn't kept");
+    }
+
+    // The database refuses it too, whatever the code above it does.
+    let created = open_case(&router, &[random_hash()]).await;
+    for change in ["is_over_18_when_taken = NULL", "active_threat = NULL"] {
+        let err = sqlx::query(&format!(
+            "UPDATE case_attestations SET {change} WHERE case_id = $1::uuid"
+        ))
+        .bind(created["case_id"].as_str().unwrap())
+        .execute(&state.pool)
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("case_attestations_2027_01_complete"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_threat_answer_is_required_and_kept() {
+    let (state, router, _) = setup().await;
+    let mut a = attestation();
+    a.as_object_mut().unwrap().remove("active_threat");
+    let (status, body) = call(
+        &router,
+        post(
+            "/api/cases",
+            json!({ "attestation": a, "hashes": [random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body["error"].as_str().unwrap().contains("active_threat"));
+
+    for answer in [true, false] {
+        let mut a = attestation();
+        a["active_threat"] = json!(answer);
+        let (status, created) = call(
+            &router,
+            post(
+                "/api/cases",
+                json!({ "attestation": a, "hashes": [random_hash()] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(
+            stored_threat(&state.pool, &created).await,
+            Some(answer),
+            "active_threat"
+        );
+    }
+}
+
+/// Pages loaded before the new wording went live keep working until it is switched off.
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_old_wording_still_works_and_has_no_threat_answer() {
+    let (state, router, _) = setup().await;
+    let mut a = old_attestation();
+    a["is_over_18_when_taken"] = Value::Null;
+    let (status, created) = call(
+        &router,
+        post(
+            "/api/cases",
+            json!({ "attestation": a, "hashes": [random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(stored_threat(&state.pool, &created).await, None);
+
+    let mut a = old_attestation();
+    a["active_threat"] = json!(true);
+    let (status, _) = call(
+        &router,
+        post(
+            "/api/cases",
+            json!({ "attestation": a, "hashes": [random_hash()] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "it didn't ask");
+}
+
+async fn stored_threat(pool: &sqlx::PgPool, created: &Value) -> Option<bool> {
+    sqlx::query_scalar("SELECT active_threat FROM case_attestations WHERE case_id = $1::uuid")
+        .bind(created["case_id"].as_str().unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -788,7 +927,7 @@ async fn signing_in_gives_a_15_minute_case_scoped_jwt() {
     assert_eq!(me["case_number"], number);
     assert_eq!(me["status"], "submitted");
     assert_eq!(me["hash_count"], 1);
-    assert_eq!(me["attestation_version"], "2026-12-v1");
+    assert_eq!(me["attestation_version"], "2027-01-v1");
     assert!(me["attested_at"].is_string());
     assert!(me["pin_rotated_at"].is_null());
     let ends: chrono::DateTime<chrono::Utc> =

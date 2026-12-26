@@ -167,7 +167,8 @@ pub async fn list_cases(
                (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
                EXISTS (SELECT 1 FROM case_complaints x WHERE x.case_id = c.id) AS has_complaint,
                a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
-               a.content_is_intimate, a.shared_without_consent, a.good_faith, a.attested_at
+               a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
+               a.attested_at
         FROM cases c
         JOIN case_attestations a ON a.case_id = c.id
         WHERE c.kind = 'intake' AND c.status = $1
@@ -303,7 +304,8 @@ pub async fn get_case(
         SELECT c.id, c.case_number, c.status, c.created_at, c.status_changed_at,
                c.reviewed_by, c.reviewed_at, c.review_reason,
                a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
-               a.content_is_intimate, a.shared_without_consent, a.good_faith, a.attested_at
+               a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
+               a.attested_at
         FROM cases c
         JOIN case_attestations a ON a.case_id = c.id
         WHERE c.case_number = $1 AND c.kind = 'intake'

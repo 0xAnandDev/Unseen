@@ -1,4 +1,5 @@
 import { NetworkOnly } from "../components/OfflineState";
+import { SafetyNote } from "../components/QuickExit";
 import { Reveal } from "../components/Reveal";
 import { Dashboard } from "../case/Dashboard";
 import { PinCard } from "../case/PinCard";
@@ -24,6 +25,7 @@ export default function Case() {
       </header>
       <section className="section band case-section">
         <div className="container narrow">
+          <SafetyNote />
           {oneTimePin && (
             <div className="panel">
               <PinCard />

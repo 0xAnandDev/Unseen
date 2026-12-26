@@ -4,11 +4,12 @@ import { attestationRows, attestationSummary } from "./attestation";
 import { checkReviewerId, checkReviewerKey, conflictText, reasonProblem, receiptText } from "./review";
 
 const attestation: Attestation = {
-  version: "2026-12-v1",
+  version: "2027-01-v1",
   is_depicted_or_authorized: true,
   is_over_18_when_taken: true,
   content_is_intimate: true,
   shared_without_consent: true,
+  active_threat: false,
   good_faith: true,
 };
 
@@ -61,7 +62,9 @@ describe("attestation wording", () => {
   });
 
   it("never turns 'not sure' into yes or no", () => {
-    const age = attestationRows({ ...attestation, is_over_18_when_taken: null })[1];
-    expect(age.answer).toBe("Not sure");
+    const answer = (a: Attestation, words: string) => attestationRows(a).find((r) => r.question.includes(words))?.answer;
+    expect(answer({ ...attestation, is_over_18_when_taken: null }, "18 or older")).toBe("Not sure");
+    expect(answer({ ...attestation, active_threat: null }, "threatened")).toBe("Not asked");
+    expect(answer({ ...attestation, active_threat: true }, "threatened")).toBe("Yes");
   });
 });

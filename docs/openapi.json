@@ -400,7 +400,7 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "422": {
-            "description": "Unknown attestation version, a required confirmation is false, or the body has the wrong shape",
+            "description": "Unknown attestation version, a required confirmation is false, someone shown was or may have been under 18, or the body has the wrong shape",
             "content": {
               "application/json": {
                 "schema": {
@@ -1542,8 +1542,8 @@
         "properties": {
           "version": {
             "type": "string",
-            "description": "The wording the person was shown. Currently only `2026-12-v1`.",
-            "example": "2026-12-v1"
+            "description": "The wording the person was shown: `2027-01-v1`, or `2026-12-v1` from older pages.",
+            "example": "2027-01-v1"
           },
           "is_depicted_or_authorized": {
             "type": "boolean",
@@ -1554,7 +1554,7 @@
               "boolean",
               "null"
             ],
-            "description": "`None` = not sure."
+            "description": "Must be `true` with `2027-01-v1`. With `2026-12-v1`, `null` = not sure."
           },
           "content_is_intimate": {
             "type": "boolean"
@@ -1562,6 +1562,13 @@
           "shared_without_consent": {
             "type": "boolean",
             "description": "`false` = threatened, not (yet) shared."
+          },
+          "active_threat": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Someone is threatening the person or demanding something right now. Required with\n`2027-01-v1`, not accepted with `2026-12-v1`, which didn't ask."
           },
           "good_faith": {
             "type": "boolean",
@@ -1584,7 +1591,7 @@
           "version": {
             "type": "string",
             "description": "The wording they were shown.",
-            "example": "2026-12-v1"
+            "example": "2027-01-v1"
           },
           "is_depicted_or_authorized": {
             "type": "boolean"
@@ -1594,7 +1601,7 @@
               "boolean",
               "null"
             ],
-            "description": "`null` = not sure."
+            "description": "`null` = not sure (only possible with `2026-12-v1`)."
           },
           "content_is_intimate": {
             "type": "boolean"
@@ -1602,6 +1609,13 @@
           "shared_without_consent": {
             "type": "boolean",
             "description": "`false` = threatened, not (yet) shared."
+          },
+          "active_threat": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Someone was making threats or demands when the case was opened. `null` = not asked\n(`2026-12-v1`)."
           },
           "good_faith": {
             "type": "boolean"
@@ -1674,7 +1688,7 @@
               "null"
             ],
             "description": "The attestation wording they agreed to.",
-            "example": "2026-12-v1"
+            "example": "2027-01-v1"
           },
           "attested_at": {
             "type": [
