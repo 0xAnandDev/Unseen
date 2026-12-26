@@ -28,16 +28,10 @@ use crate::{AppState, audit, queue_platform_event};
 /// Attestation wordings the API accepts. The website shows the text for one of these
 /// and sends its version back, so we know exactly what the person agreed to.
 ///
-/// [`ATTESTATION_V1`] is only here until the website that sends [`ATTESTATION_V2`] is live.
-/// It still lets a case be opened for someone who was, or may have been, under 18, so
-/// remove it from this list (and nothing else) once no page sends it any more.
-pub const ATTESTATION_VERSIONS: &[&str] = &[ATTESTATION_V1, ATTESTATION_V2];
-
-/// The first wording: age could be "no" or "not sure", threats weren't asked about.
-pub const ATTESTATION_V1: &str = "2026-12-v1";
-
-/// Everyone shown was 18 or older, and whether someone is making threats now.
-pub const ATTESTATION_V2: &str = "2027-01-v1";
+/// `2027-01-v1`: everyone shown was 18 or older, and whether someone is making threats now.
+/// `2026-12-v1`, which allowed "not sure" about age, is refused; cases opened with it are
+/// kept and can still be read.
+pub const ATTESTATION_VERSIONS: &[&str] = &["2027-01-v1"];
 
 /// Most fingerprints one case may hold.
 pub const MAX_HASHES_PER_CASE: usize = 10;
@@ -46,18 +40,17 @@ pub const MAX_HASHES_PER_CASE: usize = 10;
 /// `content_is_intimate` and `good_faith` must be `true`.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct Attestation {
-    /// The wording the person was shown: `2027-01-v1`, or `2026-12-v1` from older pages.
+    /// The wording the person was shown. Only `2027-01-v1` is accepted.
     #[schema(example = "2027-01-v1")]
     pub version: String,
     /// I am the person shown, or authorised to act for them.
     pub is_depicted_or_authorized: bool,
-    /// Must be `true` with `2027-01-v1`. With `2026-12-v1`, `null` = not sure.
+    /// Must be `true`: this service takes no images of anyone who was, or may have been, under 18.
     pub is_over_18_when_taken: Option<bool>,
     pub content_is_intimate: bool,
     /// `false` = threatened, not (yet) shared.
     pub shared_without_consent: bool,
-    /// Someone is threatening the person or demanding something right now. Required with
-    /// `2027-01-v1`, not accepted with `2026-12-v1`, which didn't ask.
+    /// Someone is threatening the person or demanding something right now. Required.
     pub active_threat: Option<bool>,
     /// I am reporting in good faith and the information is true.
     pub good_faith: bool,
@@ -169,25 +162,19 @@ pub async fn create_case(
             missing.join(", ")
         )));
     }
-    if a.version == ATTESTATION_V2 {
-        // Checked before the hashes are looked at. Nothing about the refused request is
-        // stored or logged.
-        if a.is_over_18_when_taken != Some(true) {
-            return Err(ApiError::Unprocessable(
-                "this service can't take images of anyone who was, or may have been, under 18: \
-                 use https://takeitdown.ncmec.org instead (is_over_18_when_taken must be true)"
-                    .into(),
-            ));
-        }
-        if a.active_threat.is_none() {
-            return Err(ApiError::Unprocessable(
-                "active_threat is required, true or false".into(),
-            ));
-        }
-    } else if a.active_threat.is_some() {
-        return Err(ApiError::Unprocessable(format!(
-            "active_threat isn't part of attestation {ATTESTATION_V1}"
-        )));
+    // Checked before the hashes are looked at. Nothing about the refused request is
+    // stored or logged.
+    if a.is_over_18_when_taken != Some(true) {
+        return Err(ApiError::Unprocessable(
+            "this service can't take images of anyone who was, or may have been, under 18: \
+             use https://takeitdown.ncmec.org instead (is_over_18_when_taken must be true)"
+                .into(),
+        ));
+    }
+    if a.active_threat.is_none() {
+        return Err(ApiError::Unprocessable(
+            "active_threat is required, true or false".into(),
+        ));
     }
 
     if body.hashes.is_empty() || body.hashes.len() > MAX_HASHES_PER_CASE {

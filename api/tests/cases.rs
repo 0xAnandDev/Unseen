@@ -154,7 +154,7 @@ fn attestation() -> Value {
     })
 }
 
-/// What pages from before 2027-01-v1 send.
+/// What pages from before 2027-01-v1 sent.
 fn old_attestation() -> Value {
     let mut a = attestation();
     a["version"] = json!("2026-12-v1");
@@ -598,35 +598,55 @@ async fn the_threat_answer_is_required_and_kept() {
     }
 }
 
-/// Pages loaded before the new wording went live keep working until it is switched off.
+/// It let "not sure" through, so nothing sent with it is accepted, not even a clear answer.
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
-async fn the_old_wording_still_works_and_has_no_threat_answer() {
+async fn the_old_wording_is_refused() {
     let (state, router, _) = setup().await;
-    let mut a = old_attestation();
-    a["is_over_18_when_taken"] = Value::Null;
-    let (status, created) = call(
-        &router,
-        post(
-            "/api/cases",
-            json!({ "attestation": a, "hashes": [random_hash()] }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    assert_eq!(stored_threat(&state.pool, &created).await, None);
+    for age in [json!(true), json!(false), Value::Null] {
+        let mut a = old_attestation();
+        a["is_over_18_when_taken"] = age;
+        let hash = random_hash();
+        let (status, body) = call(
+            &router,
+            post("/api/cases", json!({ "attestation": a, "hashes": [hash] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{a}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("2027-01-v1"), "{error}");
+        assert!(!error.contains("2026-12-v1"), "{error}");
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM hashes WHERE hash_hex = $1")
+            .bind(&hash)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0, "the fingerprint isn't kept");
+    }
+}
 
-    let mut a = old_attestation();
-    a["active_threat"] = json!(true);
-    let (status, _) = call(
-        &router,
-        post(
-            "/api/cases",
-            json!({ "attestation": a, "hashes": [random_hash()] }),
-        ),
+/// Cases opened with the old wording stay usable by the people who opened them.
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_case_opened_with_the_old_wording_still_works() {
+    let (state, router, _) = setup().await;
+    let created = open_case(&router, &[random_hash()]).await;
+    sqlx::query(
+        r#"UPDATE case_attestations
+           SET attestation_version = '2026-12-v1', is_over_18_when_taken = NULL, active_threat = NULL
+           WHERE case_id = $1"#,
     )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "it didn't ask");
+    .bind(case_id_of(&created))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (number, pin) = number_and_pin(&created);
+    let tok = token(&router, &number, &pin).await;
+    let (status, body) = call(&router, with_token("GET", "/api/cases/me", &tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["attestation_version"], "2026-12-v1");
+    let (status, body) = call(&router, with_token("POST", "/api/cases/me/submit", &tok)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 async fn stored_threat(pool: &sqlx::PgPool, created: &Value) -> Option<bool> {
