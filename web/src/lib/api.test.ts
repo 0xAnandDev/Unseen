@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   getMyCase,
+  getMyComplaint,
+  getMyDossier,
   openCase,
   rotateMyPin,
+  saveMyComplaint,
   startCaseSession,
   submitMyCase,
   withdrawMyCase,
+  type Complaint,
   type NewCase,
 } from "./api";
 
@@ -63,6 +67,46 @@ describe("case endpoints", () => {
       expect(init.headers).toEqual({ authorization: "Bearer tok" });
       expect(init.body).toBeUndefined();
     }
+  });
+});
+
+describe("complaint endpoints", () => {
+  const complaint: Complaint = {
+    category: "sextortion",
+    sub_category: null,
+    incident_at: "2026-12-20T16:00:00.000Z",
+    delay_reason: null,
+    location: null,
+    platforms: [],
+    narrative: "x",
+    suspect: null,
+    anonymous: true,
+  };
+
+  it("saves exactly the complaint with PUT and the bearer token", async () => {
+    const mock = answer(200, {});
+    await saveMyComplaint("tok", complaint);
+    const [url, init] = mock.mock.calls[0];
+    expect(`${init.method} ${url}`).toBe("PUT /api/cases/me/complaint");
+    expect(init.headers).toMatchObject({ authorization: "Bearer tok" });
+    expect(JSON.parse(init.body as string)).toEqual(complaint);
+  });
+
+  it("asks for the NCRP dossier, uncached", async () => {
+    const mock = answer(200, {});
+    await getMyDossier("tok");
+    const [url, init] = mock.mock.calls[0];
+    expect(url).toBe("/api/cases/me/dossier?format=ncrp-in");
+    expect(init).toMatchObject({ method: "GET", cache: "no-store", headers: { authorization: "Bearer tok" } });
+  });
+
+  it("reads 'nothing saved yet' as null, but not other failures", async () => {
+    answer(404, { error: "no complaint has been saved for this case yet", code: "not_found" });
+    expect(await getMyComplaint("tok")).toBeNull();
+    answer(404, "some proxy page");
+    expect(await failure(getMyComplaint("tok"))).toMatchObject({ status: 404 });
+    answer(401, { error: "sign in again", code: "invalid_token" });
+    expect(await failure(getMyComplaint("tok"))).toMatchObject({ status: 401 });
   });
 });
 

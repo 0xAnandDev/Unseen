@@ -1,6 +1,7 @@
 /**
  * Calls to the Rust API. Photos are never sent: only 64-character hashes, the
- * answers on the intake form, and the case number and PIN (or key) of a case.
+ * answers on the intake form, the case number and PIN (or key) of a case, and the
+ * incident details a person chooses to save with their case.
  *
  * In development, Vite forwards /api and /health to http://localhost:8080
  * (see vite.config.ts), so the browser thinks it is talking to its own
@@ -226,3 +227,114 @@ export const withdrawMyCase = (token: string) => call<CaseView>("/api/cases/me/w
 
 /** POST /api/cases/me/pin: a new PIN and a new token. The old PIN and token stop working. */
 export const rotateMyPin = (token: string) => call<RotatedPin>("/api/cases/me/pin", bearer(token, "POST"));
+
+// ---------- Complaint and filing dossier ----------
+
+export type ComplaintCategory = "ncii_intimate_image" | "sextortion" | "impersonation" | "harassment";
+
+export interface ComplaintLocation {
+  state: string;
+  district: string;
+  police_station: string | null;
+}
+
+export interface ComplaintPlatform {
+  platform_name: string;
+  /** http(s) addresses only. May be empty. */
+  profile_or_post_urls: string[];
+}
+
+export interface ComplaintSuspect {
+  name: string | null;
+  handles: string[];
+  phone: string | null;
+  email: string | null;
+  notes: string | null;
+}
+
+/** The API refuses fields it doesn't know, so send exactly these. */
+export interface Complaint {
+  category: ComplaintCategory;
+  sub_category: string | null;
+  incident_at: string;
+  delay_reason: string | null;
+  /** Required unless `anonymous`. */
+  location: ComplaintLocation | null;
+  platforms: ComplaintPlatform[];
+  narrative: string;
+  suspect: ComplaintSuspect | null;
+  anonymous: boolean;
+}
+
+export interface SavedComplaint {
+  complaint: Complaint;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ComplaintReceipt {
+  case_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NarrativeCheck {
+  characters: number;
+  min_characters: number;
+  max_characters: number;
+  meets_minimum: boolean;
+  /** How much of the narrative is the person's own text. It comes first. */
+  own_characters: number;
+  /** Sentences with facts saved in the case were added after it. */
+  case_facts_added: boolean;
+  /** The end was cut to fit the maximum. */
+  shortened: boolean;
+}
+
+/** GET /api/cases/me/dossier with format=ncrp-in. */
+export interface NcrpDossier {
+  schema: string;
+  format: string;
+  generated_at: string;
+  case: {
+    case_id: string;
+    case_number: string;
+    status: CaseStatus;
+    created_at: string;
+    status_changed_at: string;
+  };
+  /** file_sha256 is always null for now: only the PDQ hash is ever sent. */
+  evidence_hashes: { algorithm: string; pdq: string; file_sha256: string | null; recorded_at: string }[];
+  attestation: Attestation & { attested_at: string };
+  complaint: Complaint;
+  complaint_created_at: string;
+  complaint_updated_at: string;
+  ncrp_safe_narrative: string;
+  ncrp: {
+    /** DD/MM/YYYY, Indian time. */
+    incident_date: string;
+    /** 24-hour HH:MM, Indian time. */
+    incident_time: string;
+    narrative_check: NarrativeCheck;
+  };
+}
+
+/** PUT /api/cases/me/complaint: save the complaint, replacing any earlier one. 409 once the case is final. */
+export const saveMyComplaint = (token: string, complaint: Complaint) =>
+  call<ComplaintReceipt>("/api/cases/me/complaint", {
+    method: "PUT",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify(complaint),
+  });
+
+/** GET /api/cases/me/complaint: the saved complaint, or null if there is none yet. */
+export const getMyComplaint = (token: string): Promise<SavedComplaint | null> =>
+  call<SavedComplaint>("/api/cases/me/complaint", bearer(token, "GET")).catch((e: unknown) => {
+    if (e instanceof ApiError && e.status === 404 && e.code === "not_found") return null;
+    throw e;
+  });
+
+/** GET /api/cases/me/dossier: the case as one document, with the fields for cybercrime.gov.in. */
+export const getMyDossier = (token: string) =>
+  call<NcrpDossier>("/api/cases/me/dossier?format=ncrp-in", bearer(token, "GET"));

@@ -84,6 +84,9 @@ export function describeStatus(status: string): StatusInfo {
 export const canSubmit = (status: string) => status === "submitted";
 export const canWithdraw = (status: string) => ["submitted", "pending_review", "approved"].includes(status);
 
+/** Nothing about a final case can change. Unknown statuses count as open; the API has the last word. */
+export const isFinal = (status: string) => ["rejected", "withdrawn", "expired"].includes(status);
+
 /** The text file a person can save. Windows line ends, so Notepad shows it properly everywhere. */
 export function recoveryKeyText(caseNumber: string, pin: string, caseUrl: string): string {
   return [

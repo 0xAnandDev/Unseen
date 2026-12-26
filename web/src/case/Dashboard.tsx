@@ -8,11 +8,23 @@ import {
   type CaseDetails,
   type CaseView,
 } from "../lib/api";
+import { panelId, tabId, Tabs, type TabDef } from "../components/Tabs";
 import { canSubmit, canWithdraw, describeStatus, formatCountdown } from "../lib/caseInfo";
 import { errorText, useCaseSession, useSecondsLeft, type Session } from "./CaseSession";
+import { ComplaintSection } from "./ComplaintSection";
+import { DossierPanel } from "./DossierPanel";
+import { useComplaint } from "./useComplaint";
 
 type Busy = null | "refresh" | "submit" | "withdraw" | "rotate";
-type Confirming = null | "withdraw" | "rotate";
+type Confirming = null | "withdraw" | "rotate" | "signout";
+
+type CaseTab = "manage" | "incident" | "dossier";
+const TAB_BASE = "case";
+const TABS: TabDef<CaseTab>[] = [
+  { id: "manage", label: "Manage case" },
+  { id: "incident", label: "Incident details" },
+  { id: "dossier", label: "Filing dossier" },
+];
 
 const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
@@ -21,11 +33,16 @@ function Time({ at }: { at: string }) {
 }
 
 export function Dashboard({ session }: { session: Session }) {
-  const { withToken, start, signOut, oneTimePin, setOneTimePin } = useCaseSession();
+  const { withToken, start, signOut, oneTimePin, setOneTimePin, complaintDraft } = useCaseSession();
   const [details, setDetails] = useState<CaseDetails | null>(null);
   const [busy, setBusy] = useState<Busy>("refresh");
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [tab, setTab] = useState<CaseTab>("manage");
+  // Goes up with every refresh, so the complaint is read again too.
+  const [version, setVersion] = useState(0);
+  const complaint = useComplaint(details?.case_id ?? null, version);
+  const unsaved = complaintDraft?.dirty === true;
   const secondsLeft = useSecondsLeft(session.expiresAt);
 
   const load = useCallback(async () => setDetails(await withToken(getMyCase)), [withToken]);
@@ -61,6 +78,7 @@ export function Dashboard({ session }: { session: Session }) {
   const refresh = () =>
     run("refresh", async () => {
       await load();
+      setVersion((v) => v + 1);
       return "Up to date.";
     });
 
@@ -107,10 +125,26 @@ export function Dashboard({ session }: { session: Session }) {
         <button type="button" className="btn small" onClick={refresh} disabled={busy !== null}>
           {busy === "refresh" ? "Loading…" : "Refresh"}
         </button>
-        <button type="button" className="btn small" onClick={signOut}>
-          Sign out
-        </button>
+        {confirming !== "signout" && (
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => (unsaved ? setConfirming("signout") : signOut())}
+          >
+            Sign out
+          </button>
+        )}
       </div>
+      {confirming === "signout" && (
+        <Confirm
+          danger
+          question="Sign out and lose the incident details you haven't saved?"
+          yes="Yes, sign out"
+          busy={false}
+          onYes={signOut}
+          onNo={() => setConfirming(null)}
+        />
+      )}
     </div>
   );
 
@@ -130,6 +164,18 @@ export function Dashboard({ session }: { session: Session }) {
   }
 
   const status = describeStatus(details.status);
+  const panel = (key: CaseTab, children: ReactNode) => (
+    <div
+      id={panelId(TAB_BASE, key)}
+      role="tabpanel"
+      aria-labelledby={tabId(TAB_BASE, key)}
+      hidden={tab !== key}
+      className="tab-panel"
+      tabIndex={0}
+    >
+      {children}
+    </div>
+  );
   return (
     <>
       <div className="panel">
@@ -155,78 +201,110 @@ export function Dashboard({ session }: { session: Session }) {
         {message}
       </div>
 
-      <div className="panel">
-        <div className="step">Actions</div>
-        <h2 className="panel-title">Manage your case</h2>
-        <ul className="case-actions">
-          {canSubmit(details.status) && (
-            <Action
-              title="Submit for review"
-              text="Send your case to a reviewer. Platforms only hear about it once it's approved."
-            >
-              <button type="button" className="btn primary" onClick={submit} disabled={busy !== null}>
-                {busy === "submit" ? "Submitting…" : "Submit for review"}
-              </button>
-            </Action>
-          )}
+      <div className="case-tabs">
+        <Tabs base={TAB_BASE} label="Your case" tabs={TABS} active={tab} onChange={setTab} />
+      </div>
 
-          <Action
-            title="Change your recovery PIN"
-            text="Do this if someone may have seen it. The old PIN stops working straight away, and anyone else signed in to this case is signed out."
-          >
-            {confirming === "rotate" ? (
-              <Confirm
-                question="Replace your PIN now? You'll need to save the new one."
-                yes={busy === "rotate" ? "Changing…" : "Yes, change it"}
-                busy={busy !== null}
-                onYes={() => rotate(details.case_number)}
-                onNo={() => setConfirming(null)}
-              />
-            ) : (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setConfirming("rotate")}
-                disabled={busy !== null || oneTimePin !== null}
+      {panel(
+        "manage",
+        <div className="panel">
+          <div className="step">Actions</div>
+          <h2 className="panel-title">Manage your case</h2>
+          <ul className="case-actions">
+            {canSubmit(details.status) && (
+              <Action
+                title="Submit for review"
+                text="Send your case to a reviewer. Platforms only hear about it once it's approved."
               >
-                Change PIN
-              </button>
+                <button type="button" className="btn primary" onClick={submit} disabled={busy !== null}>
+                  {busy === "submit" ? "Submitting…" : "Submit for review"}
+                </button>
+              </Action>
             )}
-            {oneTimePin && <p className="note">Save the PIN at the top of this page and hide it first.</p>}
-          </Action>
 
-          {canWithdraw(details.status) && (
             <Action
-              title="Withdraw this case"
-              text={
-                details.status === "approved"
-                  ? "Platforms are told to stop blocking your images. A withdrawn case can't be reopened."
-                  : "The case ends and won't be sent to any platform. A withdrawn case can't be reopened."
-              }
+              title="Change your recovery PIN"
+              text="Do this if someone may have seen it. The old PIN stops working straight away, and anyone else signed in to this case is signed out."
             >
-              {confirming === "withdraw" ? (
+              {confirming === "rotate" ? (
                 <Confirm
-                  danger
-                  question="Withdraw this case for good?"
-                  yes={busy === "withdraw" ? "Withdrawing…" : "Yes, withdraw it"}
+                  question="Replace your PIN now? You'll need to save the new one."
+                  yes={busy === "rotate" ? "Changing…" : "Yes, change it"}
                   busy={busy !== null}
-                  onYes={withdraw}
+                  onYes={() => rotate(details.case_number)}
                   onNo={() => setConfirming(null)}
                 />
               ) : (
                 <button
                   type="button"
-                  className="btn danger"
-                  onClick={() => setConfirming("withdraw")}
-                  disabled={busy !== null}
+                  className="btn"
+                  onClick={() => setConfirming("rotate")}
+                  disabled={busy !== null || oneTimePin !== null}
                 >
-                  Withdraw case
+                  Change PIN
                 </button>
               )}
+              {oneTimePin && <p className="note">Save the PIN at the top of this page and hide it first.</p>}
             </Action>
-          )}
-        </ul>
-      </div>
+
+            {canWithdraw(details.status) && (
+              <Action
+                title="Withdraw this case"
+                text={
+                  details.status === "approved"
+                    ? "Platforms are told to stop blocking your images. A withdrawn case can't be reopened."
+                    : "The case ends and won't be sent to any platform. A withdrawn case can't be reopened."
+                }
+              >
+                {confirming === "withdraw" ? (
+                  <Confirm
+                    danger
+                    question={
+                      unsaved
+                        ? "Withdraw this case for good? The incident details you haven't saved can't be saved afterwards."
+                        : "Withdraw this case for good?"
+                    }
+                    yes={busy === "withdraw" ? "Withdrawing…" : "Yes, withdraw it"}
+                    busy={busy !== null}
+                    onYes={withdraw}
+                    onNo={() => setConfirming(null)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="btn danger"
+                    onClick={() => setConfirming("withdraw")}
+                    disabled={busy !== null}
+                  >
+                    Withdraw case
+                  </button>
+                )}
+              </Action>
+            )}
+          </ul>
+        </div>,
+      )}
+
+      {panel(
+        "incident",
+        <ComplaintSection
+          caseId={details.case_id}
+          status={details.status}
+          complaint={complaint}
+          onEnded={() => load().catch(() => {})}
+        />,
+      )}
+
+      {panel(
+        "dossier",
+        <DossierPanel
+          // Anything that changes the dossier clears the copy on screen.
+          key={`${details.status} ${complaint.saved?.updated_at} ${version}`}
+          complaint={complaint}
+          unsaved={unsaved}
+          onEdit={() => setTab("incident")}
+        />,
+      )}
     </>
   );
 }

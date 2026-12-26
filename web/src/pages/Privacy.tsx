@@ -7,7 +7,7 @@ const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
 export default function Privacy() {
   usePageMeta(
     "Privacy policy · Unseen",
-    "Unseen never receives images or personal details. Plain-English explanation of what is stored, for how long and why.",
+    "Unseen never receives your images. Plain-English explanation of what is stored, for how long and why.",
   );
   return (
     <>
@@ -16,7 +16,7 @@ export default function Privacy() {
           <Reveal>
             <div className="eyebrow">Privacy policy</div>
             <h1 className="display" style={{ maxWidth: "16ch" }}>
-              Zero images. Zero personal details.
+              Zero images. Only the words you choose.
             </h1>
             <p className="lede">
               This is a plain-English description of what Unseen does with data, written from what the code actually
@@ -36,7 +36,7 @@ export default function Privacy() {
               </div>
               <div>
                 <strong>0</strong>
-                <span>names, emails or phone numbers asked for</span>
+                <span>names, emails or phone numbers of yours asked for</span>
               </div>
               <div>
                 <strong>0</strong>
@@ -58,7 +58,10 @@ export default function Privacy() {
             <h2>What we never receive</h2>
             <ul>
               <li>Images, thumbnails or any pixels of them</li>
-              <li>Your name, email address, phone number or any account details (there are no accounts)</li>
+              <li>
+                Your name, email address or phone number, unless you write them into your incident details yourself. We
+                never ask for them, and there are no accounts.
+              </li>
               <li>Your IP address in readable form</li>
             </ul>
 
@@ -71,6 +74,12 @@ export default function Privacy() {
                 <strong>Your answers on the intake form</strong>, if you file a case: the statements you confirm, whether
                 the images were shared, and whether the person was 18 or older. They show that the report was made in
                 good faith.
+              </li>
+              <li>
+                <strong>Your incident details</strong>, only if you add them to a case: what happened and when, where,
+                the platforms and links, and anything you choose to say about the person who did it. They are encrypted
+                with AES-256-GCM before they are stored and never written to our logs. They are decrypted when you open
+                your case or prepare your filing dossier.
               </li>
               <li>
                 <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.
@@ -96,7 +105,7 @@ export default function Privacy() {
             <p>
               Signing in with your case number and recovery PIN gives your browser a pass that lasts 15 minutes. It is
               kept only in the memory of the open tab, never in cookies or browser storage, so reloading or closing the
-              tab signs you out.
+              tab signs you out. Incident details you are still typing are kept the same way until you save them.
             </p>
 
             <h2>How long we keep it</h2>
@@ -106,7 +115,7 @@ export default function Privacy() {
               case ID and secret key. Cases you file yourself don't expire on their own; you can withdraw one with its
               case number and recovery PIN. A withdrawn or expired case stops matching straight away; its record, including
               the fingerprint, stays in the database marked as withdrawn or expired, because there is no automatic
-              purge yet. Audit log entries are kept because they are evidence that the system behaved correctly; they
+              purge yet. Incident details you saved also stay, encrypted. Audit log entries are kept because they are evidence that the system behaved correctly; they
               contain no fingerprints and no personal details.
             </p>
 

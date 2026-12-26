@@ -266,8 +266,8 @@ export default function Home() {
             <div className="eyebrow">Privacy by design</div>
             <h2 className="h2">The whole request fits on one line.</h2>
             <p className="lede">
-              There's no account to create and nothing personal to type. What reaches the server is a fingerprint, and
-              the secrets that prove a case is yours are stored only as hashes.
+              There's no account to create. To protect an image, what reaches the server is a fingerprint, and the
+              secrets that prove a case is yours are stored only as hashes.
             </p>
             <ul className="checklist">
               <li>
