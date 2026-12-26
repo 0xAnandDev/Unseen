@@ -594,3 +594,50 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 @media (max-width: 700px) { .ptable { display: block; overflow-x: auto; } .ptable td:first-child { white-space: normal; } }
 .codeblock pre code, .op .codeblock code { background: none; padding: 0; border-radius: 0; color: inherit; font-size: inherit; overflow-wrap: normal; }
 .docs-nav > div + div > h4:first-child { margin-top: 28px; }
+
+/* ============ Incident details and filing dossier (/case) ============ */
+.case-tabs { margin-top: 24px; }
+@media (max-width: 480px) { .case-tabs .tabs { display: flex; } .case-tabs .tab { flex: 1 0 auto; padding: 0 8px; font-size: 13px; } }
+.complaint { margin-top: 32px; }
+.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
+.complaint section { display: grid; gap: 18px; padding: 28px 0; border-top: 1px solid var(--line); }
+.complaint section > *, .field-pair > * { min-width: 0; }
+.complaint section h3 { font-size: 18px; }
+.complaint section h3 + .note { margin-top: -10px; }
+.complaint .field { font-size: 14px; }
+.complaint .field label { color: var(--ink); font-weight: 500; }
+.complaint .field small { font-size: 13px; }
+.complaint .optional { color: var(--grey-2); font-weight: 400; }
+.complaint .field input, .complaint .field textarea, .complaint .field select { width: 100%; min-width: 0; font-family: var(--sans); font-size: 16px; line-height: 1.5; padding: 11px 14px; border-radius: var(--r-input); border: 1px solid var(--line); background: var(--stone); color: var(--ink); }
+.complaint .field textarea { resize: vertical; }
+.complaint .field select { height: 48px; text-overflow: ellipsis; }
+.complaint .field select:focus { outline: none; border-color: var(--ink); background: var(--white); }
+.complaint .field [aria-invalid="true"] { border-color: var(--bad); }
+.field-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.field-error { color: var(--bad); }
+.counter { flex: none; font-size: 13px; color: var(--grey-2); font-variant-numeric: tabular-nums; }
+.counter.over { color: var(--bad); font-weight: 600; }
+.field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+@media (max-width: 640px) { .field-pair { grid-template-columns: 1fr; } }
+.platform { display: grid; gap: 14px; margin: 0; padding: 18px; border: 1px solid var(--line); border-radius: var(--r-card); min-width: 0; }
+.url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; }
+.url-row .btn { margin-top: 35px; }
+.complaint-state { margin-top: 20px; }
+.complaint section .complaint-state { margin-top: 0; }
+.complaint-save { padding-top: 28px; border-top: 1px solid var(--line); gap: 16px; }
+.complaint-save .muted { font-size: 14px; }
+.complaint-read { margin: 28px 0 0; }
+.complaint-read > div { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 4px 24px; padding: 14px 0; border-top: 1px solid var(--line); }
+.complaint-read dt { font-size: 14px; color: var(--grey-2); }
+.complaint-read dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 640px) { .complaint-read > div { grid-template-columns: 1fr; } }
+.dossier-actions { margin-top: 24px; }
+.dossier-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 28px 0 0; }
+.dossier-facts > div { border-top: 1px solid var(--line); padding-top: 12px; }
+.dossier-facts dt { font-size: 13px; color: var(--grey-2); }
+.dossier-facts dd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 6px 0 0; font-size: 20px; font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) { .dossier-facts { grid-template-columns: 1fr; } }
+.dossier-head { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 16px; flex-wrap: wrap; margin-top: 32px; }
+.panel .dossier-head h3 { font-size: 18px; }
+.ncrp-text { margin-top: 12px; padding: 18px 20px; border-radius: var(--r-card); background: var(--stone); line-height: 1.65; overflow-wrap: anywhere; }
+.ncrp-text mark, .notice mark { background: none; color: inherit; text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--grey-2); text-underline-offset: 4px; }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { recoveryKeyText } from "../lib/caseInfo";
+import { saveFile } from "../lib/saveFile";
 import { CopyButton } from "../sandbox/CopyButton";
 import { useCaseSession } from "./CaseSession";
 
@@ -18,12 +19,7 @@ export function PinCard({ children }: { children?: ReactNode }) {
   // Made in the browser from what's on screen; nothing is requested from the server.
   function download() {
     const text = recoveryKeyText(caseNumber, pin, `${window.location.origin}/case`);
-    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "unseen-recovery-key.txt";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    saveFile("unseen-recovery-key.txt", text, "text/plain;charset=utf-8");
   }
 
   return (

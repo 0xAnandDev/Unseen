@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError, type CaseSessionToken } from "../lib/api";
+import type { ComplaintForm } from "../lib/complaint";
 
 export interface Session {
   token: string;
@@ -12,6 +13,14 @@ export interface OneTimePin {
   kind: "opened" | "rotated";
   caseNumber: string;
   pin: string;
+}
+
+/** Incident details being typed. */
+export interface ComplaintDraft {
+  caseId: string;
+  form: ComplaintForm;
+  /** Differs from what is saved. */
+  dirty: boolean;
 }
 
 type Ended = "expired" | "refused" | null;
@@ -27,6 +36,12 @@ interface CaseSessionValue {
   /** Kept until the person says they saved it, so changing page or a session ending can't lose it. */
   oneTimePin: OneTimePin | null;
   setOneTimePin: (pin: OneTimePin | null) => void;
+  /**
+   * In memory only, like the token. Outlives an expired session, so 15 minutes of
+   * writing isn't lost: it comes back after signing in to the same case.
+   */
+  complaintDraft: ComplaintDraft | null;
+  setComplaintDraft: (draft: ComplaintDraft | null) => void;
 }
 
 const CaseSessionContext = createContext<CaseSessionValue | null>(null);
@@ -39,6 +54,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [ended, setEnded] = useState<Ended>(null);
   const [oneTimePin, setOneTimePin] = useState<OneTimePin | null>(null);
+  const [complaintDraft, setComplaintDraft] = useState<ComplaintDraft | null>(null);
   // The newest session, for calls that finish after it changed.
   const current = useRef<Session | null>(null);
 
@@ -52,7 +68,10 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
     (t: CaseSessionToken) => replace({ token: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 }, null),
     [replace],
   );
-  const signOut = useCallback(() => replace(null, null), [replace]);
+  const signOut = useCallback(() => {
+    replace(null, null);
+    setComplaintDraft(null);
+  }, [replace]);
 
   const withToken = useCallback(
     async <T,>(action: (token: string) => Promise<T>): Promise<T> => {
@@ -85,17 +104,18 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
     };
   }, [session, replace]);
 
-  // Ask before closing or reloading the tab while a PIN hasn't been saved.
+  // Ask before closing or reloading the tab while a PIN or typed details haven't been saved.
+  const unsaved = oneTimePin !== null || complaintDraft?.dirty === true;
   useEffect(() => {
-    if (!oneTimePin) return;
+    if (!unsaved) return;
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [oneTimePin]);
+  }, [unsaved]);
 
   const value = useMemo(
-    () => ({ session, ended, start, signOut, withToken, oneTimePin, setOneTimePin }),
-    [session, ended, start, signOut, withToken, oneTimePin],
+    () => ({ session, ended, start, signOut, withToken, oneTimePin, setOneTimePin, complaintDraft, setComplaintDraft }),
+    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft],
   );
   return <CaseSessionContext.Provider value={value}>{children}</CaseSessionContext.Provider>;
 }

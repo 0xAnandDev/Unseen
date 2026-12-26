@@ -12,7 +12,7 @@ interface Pause {
 }
 
 export function SignIn() {
-  const { start, ended } = useCaseSession();
+  const { start, ended, complaintDraft } = useCaseSession();
   const [caseNumber, setCaseNumber] = useState("");
   const [pin, setPin] = useState("");
   const [showPin, setShowPin] = useState(false);
@@ -71,6 +71,8 @@ export function SignIn() {
           {ended === "expired"
             ? "Your 15 minutes are up, so we signed you out. Sign in again to carry on."
             : "Your session is no longer valid, so we signed you out. Sign in again to carry on."}
+          {complaintDraft?.dirty &&
+            " The incident details you hadn't saved are still in this tab. They come back when you sign in to the same case."}
         </p>
       )}
       <form className="withdraw" onSubmit={onSubmit}>
