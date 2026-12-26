@@ -450,14 +450,16 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .notfound-code { font-size: clamp(96px, 18vw, 200px); line-height: 0.9; letter-spacing: -0.05em; font-weight: 200; color: rgba(255, 255, 255, 0.92); }
 
 /* ============ Docs ============ */
-.docs-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 56px; padding-top: 48px; padding-bottom: var(--section); }
-.docs-nav { position: sticky; top: calc(var(--nav-h) + 24px); align-self: start; max-height: calc(100vh - var(--nav-h) - 48px); overflow-y: auto; font-size: 14px; padding-right: 8px; }
+.docs-layout { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 48px; padding-top: 48px; padding-bottom: var(--section); }
+/* Starts right at the navbar's edge (the gap is padding inside it), so its scrolled links disappear under the bar
+   instead of being cut off in the space below it. */
+.docs-nav { position: sticky; top: var(--nav-h); align-self: start; max-height: calc(100vh - var(--nav-h)); margin-top: -24px; padding: 24px 8px 24px 0; overflow: hidden auto; font-size: 14px; }
 .docs-nav h4 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--grey-2); margin: 28px 0 10px; }
 .docs-nav h4:first-child { margin-top: 0; }
-.docs-nav ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.docs-nav a { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; text-decoration: none; color: var(--grey-1); }
+.docs-nav ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.docs-nav a { display: flex; align-items: flex-start; gap: 10px; padding: 6px 10px; border-radius: 8px; text-decoration: none; color: var(--grey-1); }
 .docs-nav a:hover { background: var(--stone); color: var(--ink); }
-.docs-nav a code { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.docs-nav a code { min-width: 0; font-size: 12.5px; line-height: 18px; overflow-wrap: anywhere; } /* long paths wrap, at a slash when they can */
 .method { display: inline-flex; align-items: center; justify-content: center; min-width: 54px; height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--ink); font-family: var(--mono); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; flex: none; }
 .method.get { background: var(--white); color: var(--ink); }
 .method.post { background: var(--ink); color: var(--white); }

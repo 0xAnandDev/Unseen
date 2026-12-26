@@ -56,7 +56,7 @@ Open `/sandbox`.
 | Route | What it is |
 |---|---|
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
-| `/sandbox` | The live demo, in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
+| `/sandbox` | Developer and webhook pipeline demo (24-hour test cases, never reviewed or filed), in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
 | `/intake` | File a case: agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
 | `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF** |
 | `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review, open one, approve it or reject it with a reason |

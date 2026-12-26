@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { OfflineState } from "../components/OfflineState";
 import { useHealth } from "../health";
 import { CodeBlock } from "../docs/CodeBlock";
@@ -134,7 +134,9 @@ function Reference({ spec }: { spec: Spec }) {
                 <li key={e.id}>
                   <a href={`#${e.id}`}>
                     <span className={`method ${e.method}`}>{e.method.toUpperCase()}</span>
-                    <code>{e.path}</code>
+                    <code>
+                      <WrappablePath path={e.path} />
+                    </code>
                   </a>
                 </li>
               ))}
@@ -207,6 +209,16 @@ function Reference({ spec }: { spec: Spec }) {
       </div>
     </div>
   );
+}
+
+/** A path that may break onto a second line before a slash, so the sidebar never cuts it off. */
+function WrappablePath({ path }: { path: string }) {
+  return path.split(/(?=\/)/).map((part, i) => (
+    <Fragment key={i}>
+      {i > 0 && <wbr />}
+      {part}
+    </Fragment>
+  ));
 }
 
 function Operation({ spec, endpoint }: { spec: Spec; endpoint: Endpoint }) {
