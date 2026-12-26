@@ -80,7 +80,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 | Route | Who it is for | What it does |
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
-| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Fingerprint 1 to 10 images on the device, confirm the good-faith statement, get a case number and PIN |
+| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Age, country and threat questions first (under 18 stops there, with links to the right help), then fingerprint 1 to 10 images on the device, confirm the good-faith statement, get a case number and PIN |
 | [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF) |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue, approve or reject |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
@@ -161,8 +161,8 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 
 ```powershell
 cargo test                       # unit tests + tests that need no database (109 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (184 tests)
-cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers (61 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (187 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit and the safety questions (71 tests)
 ```
 
 <details>
@@ -174,7 +174,7 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, every fingerprint of a case is blocked, simulated 500 changes nothing, upload checks by distance |
 | `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes. Complaints: AES-256-GCM round trip, fresh nonces, another case / key / version or any changed byte refused, field checks name the field but never quote it. NCRP narrative: only allowed characters come out, Indian scripts stay intact, filled up with case facts or cut to fit 200 to 1500 characters |
-| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT` |
+| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; under 18 or "not sure" is refused and its hash not kept, by the API and by the database; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT` |
 | `api` `tests/review.rs` (needs Postgres + Redis) | Milestone 5: reviewer sign-in, its rate limit and its audit row; `/api/review/…` refuses victim sessions, other keys, audiences and expired tokens (`401`) and a read-only token on decisions (`403`), `/api/cases/me/…` refuses reviewer sessions; paging neither skips nor repeats a case and shows no hash, PIN or complaint text; the case view leaves out suspect, place and delay reason and is logged; approving queues `hash.added` for every hash and withdrawing afterwards `hash.removed`; rejecting needs a reason and queues nothing; two reviewers at once, the second gets `409`; with Redis down an approval changes nothing; the public upload check never reveals a real case |
 | `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
@@ -235,20 +235,21 @@ The [live API docs](https://unseen-1bm.pages.dev/docs) are the best place to bro
 | `POST` | `/api/review/cases/{case_number}/decision` | Approves (queues `hash.added` for every hash) or rejects (needs a `reason`). Needs `review:write` |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of all of the above. A copy is kept in [docs/openapi.json](docs/openapi.json) |
 
-The attestation (version `2026-12-v1`):
+The attestation (version `2027-01-v1`):
 
 ```json
 {
-  "version": "2026-12-v1",
+  "version": "2027-01-v1",
   "is_depicted_or_authorized": true,
   "is_over_18_when_taken": true,
   "content_is_intimate": true,
   "shared_without_consent": true,
+  "active_threat": false,
   "good_faith": true
 }
 ```
 
-`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` may be `null` (not sure); `shared_without_consent: false` means threatened but not yet shared. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
+`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` must also be `true`: when someone shown was, or may have been, under 18, the answer is `422` with a pointer to [Take It Down](https://takeitdown.ncmec.org), and nothing is stored. `shared_without_consent: false` means threatened but not yet shared. `active_threat` (required) says whether someone is making threats right now; it is stored unencrypted, next to the other answers, so that urgent cases can be found without decrypting anything. The older `2026-12-v1` wording, without `active_threat` and with `null` allowed for age, is accepted until the website that sends `2027-01-v1` is live. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
 
 Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted.
 
@@ -409,6 +410,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 2, milestone 3: case sessions (JWT), PIN lockout and rotation
 - [x] Phase 2, milestone 4: encrypted complaints, filing dossier with an NCRP format
 - [x] Phase 2, milestone 5: reviewer sessions, review queue, approval and rejection with webhooks
+- [x] Phase 3, milestone 1: Quick exit, and no cases for images of anyone under 18
 
 </details>
 

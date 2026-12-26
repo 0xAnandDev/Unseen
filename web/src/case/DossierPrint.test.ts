@@ -22,6 +22,7 @@ const dossier: NcrpDossier = {
     is_over_18_when_taken: null,
     content_is_intimate: true,
     shared_without_consent: true,
+    active_threat: null,
     good_faith: true,
     attested_at: "2026-12-25T06:00:00Z",
   },

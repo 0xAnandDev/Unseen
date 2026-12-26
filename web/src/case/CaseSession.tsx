@@ -42,6 +42,8 @@ interface CaseSessionValue {
    */
   complaintDraft: ComplaintDraft | null;
   setComplaintDraft: (draft: ComplaintDraft | null) => void;
+  /** For Quick exit: drops the session, PIN and draft, and lets the tab close without a question. */
+  forgetEverything: () => void;
 }
 
 const CaseSessionContext = createContext<CaseSessionValue | null>(null);
@@ -105,17 +107,38 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   }, [session, replace]);
 
   // Ask before closing or reloading the tab while a PIN or typed details haven't been saved.
+  const leaving = useRef(false);
   const unsaved = oneTimePin !== null || complaintDraft?.dirty === true;
   useEffect(() => {
     if (!unsaved) return;
-    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    const warn = (e: BeforeUnloadEvent) => {
+      if (!leaving.current) e.preventDefault();
+    };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [unsaved]);
 
+  const forgetEverything = useCallback(() => {
+    leaving.current = true; // now, because the listener above is only removed after the next render
+    replace(null, null);
+    setOneTimePin(null);
+    setComplaintDraft(null);
+  }, [replace]);
+
   const value = useMemo(
-    () => ({ session, ended, start, signOut, withToken, oneTimePin, setOneTimePin, complaintDraft, setComplaintDraft }),
-    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft],
+    () => ({
+      session,
+      ended,
+      start,
+      signOut,
+      withToken,
+      oneTimePin,
+      setOneTimePin,
+      complaintDraft,
+      setComplaintDraft,
+      forgetEverything,
+    }),
+    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft, forgetEverything],
   );
   return <CaseSessionContext.Provider value={value}>{children}</CaseSessionContext.Provider>;
 }

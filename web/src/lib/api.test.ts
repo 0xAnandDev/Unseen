@@ -38,11 +38,12 @@ describe("case endpoints", () => {
   it("opens a case with exactly the attestation and hashes", async () => {
     const newCase: NewCase = {
       attestation: {
-        version: "2026-12-v1",
+        version: "2027-01-v1",
         is_depicted_or_authorized: true,
-        is_over_18_when_taken: null,
+        is_over_18_when_taken: true,
         content_is_intimate: true,
         shared_without_consent: false,
+        active_threat: true,
         good_faith: true,
       },
       hashes: ["a".repeat(64)],

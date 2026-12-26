@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { errorText, useCaseSession } from "../case/CaseSession";
 import { BeforeYouBegin } from "../case/BeforeYouBegin";
 import { PinCard } from "../case/PinCard";
+import { SafetyQuestions, Under18Help } from "../case/SafetyQuestions";
+import { Choice } from "../components/Choice";
 import { HelplineStrip } from "../components/HelplineStrip";
 import { NetworkOnly } from "../components/OfflineState";
+import { SafetyNote } from "../components/QuickExit";
 import { Reveal } from "../components/Reveal";
 import {
   ATTESTATION_VERSION,
@@ -14,10 +17,9 @@ import {
   type NewCase,
 } from "../lib/api";
 import { hashImageFile, type HashedImage } from "../lib/hashImage";
+import { NO_ANSWERS, nextStep, type SafetyAnswers } from "../lib/safety";
 import { usePageMeta } from "../meta";
 import { ImagePicker } from "../sandbox/ImagePicker";
-
-const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
 
 interface Item {
   id: number;
@@ -29,7 +31,7 @@ interface Item {
 }
 
 type Shared = "yes" | "no" | "";
-type Age = "yes" | "no" | "unsure";
+type Step = "questions" | "under-18-help" | "terms" | "form";
 
 export default function Intake() {
   usePageMeta(
@@ -37,15 +39,19 @@ export default function Intake() {
     "Open a case without uploading anything. Your images are fingerprinted on your device and only the fingerprints are sent.",
   );
   const { oneTimePin } = useCaseSession();
-  // Asked on every visit. Kept in memory like everything else on this page.
-  const [agreed, setAgreed] = useState(false);
+  // Asked on every visit. Kept in memory like everything else on this page, and not in
+  // the address or the browser's history, so there are no extra steps to go Back to.
+  const [step, setStep] = useState<Step>("questions");
+  const [answers, setAnswers] = useState<SafetyAnswers>(NO_ANSWERS);
   const section = useRef<HTMLElement>(null);
-  // The button that was pressed is gone, so move focus and view to the form.
+  // The button that was pressed is gone, so move focus and view to the new step.
+  const shown = useRef(step);
   useEffect(() => {
-    if (!agreed) return;
-    section.current?.focus({ preventScroll: true });
+    if (shown.current === step) return;
+    shown.current = step;
+    if (step !== "under-18-help") section.current?.focus({ preventScroll: true }); // that one focuses its heading
     section.current?.scrollIntoView({ block: "start" });
-  }, [agreed]);
+  }, [step]);
   return (
     <>
       <header className="page-head">
@@ -63,11 +69,24 @@ export default function Intake() {
       <HelplineStrip />
       <section className="section band case-section" ref={section} tabIndex={-1} aria-label="File a case">
         <div className="container narrow">
+          <SafetyNote />
           {oneTimePin ? (
             <Opened />
+          ) : step === "questions" ? (
+            <SafetyQuestions
+              answers={answers}
+              onChange={setAnswers}
+              onContinue={() => setStep(nextStep(answers) === "continue" ? "terms" : "under-18-help")}
+            />
+          ) : step === "under-18-help" ? (
+            <Under18Help answers={answers} onBack={() => setStep("questions")} />
           ) : (
             <NetworkOnly>
-              {agreed ? <IntakeForm /> : <BeforeYouBegin onAgree={() => setAgreed(true)} />}
+              {step === "form" ? (
+                <IntakeForm threat={answers.threat === "yes"} />
+              ) : (
+                <BeforeYouBegin onAgree={() => setStep("form")} />
+              )}
             </NetworkOnly>
           )}
         </div>
@@ -89,7 +108,7 @@ function Opened() {
     setError(null);
     try {
       start(await startCaseSession(caseNumber, pin));
-      navigate("/case");
+      navigate("/case", { replace: true }); // one Back step less, for Quick exit
     } catch (e) {
       setError(errorText(e));
       setBusy(false);
@@ -128,7 +147,8 @@ function Opened() {
   );
 }
 
-function IntakeForm() {
+/** Only reached after a clear "no" to the under-18 question. */
+function IntakeForm({ threat }: { threat: boolean }) {
   const { setOneTimePin } = useCaseSession();
   const { items, add, remove, notice, hashing } = useFingerprints();
 
@@ -136,7 +156,6 @@ function IntakeForm() {
   const [intimate, setIntimate] = useState(false);
   const [goodFaith, setGoodFaith] = useState(false);
   const [shared, setShared] = useState<Shared>("");
-  const [age, setAge] = useState<Age>("unsure");
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -149,9 +168,10 @@ function IntakeForm() {
     attestation: {
       version: ATTESTATION_VERSION,
       is_depicted_or_authorized: depicted,
-      is_over_18_when_taken: age === "unsure" ? null : age === "yes",
+      is_over_18_when_taken: true,
       content_is_intimate: intimate,
       shared_without_consent: shared === "yes",
+      active_threat: threat,
       good_faith: goodFaith,
     },
     hashes,
@@ -239,50 +259,28 @@ function IntakeForm() {
         <h2 className="panel-title">Tell us what happened</h2>
         <fieldset className="choices">
           <legend>Have the images been shared without your consent?</legend>
-          <Radio name="shared" value="yes" current={shared} onChange={setShared} required>
+          <Choice type="radio" name="shared" checked={shared === "yes"} onChange={() => setShared("yes")} required>
             Yes, they have been shared
-          </Radio>
-          <Radio name="shared" value="no" current={shared} onChange={setShared} required>
+          </Choice>
+          <Choice type="radio" name="shared" checked={shared === "no"} onChange={() => setShared("no")} required>
             Not yet, but someone is threatening to, or I'm worried they will
-          </Radio>
+          </Choice>
         </fieldset>
-        <fieldset className="choices">
-          <legend>Was the person in the images 18 or older when they were taken?</legend>
-          <Radio name="age" value="yes" current={age} onChange={setAge}>
-            Yes
-          </Radio>
-          <Radio name="age" value="no" current={age} onChange={setAge}>
-            No
-          </Radio>
-          <Radio name="age" value="unsure" current={age} onChange={setAge}>
-            Not sure
-          </Radio>
-        </fieldset>
-        {age === "no" && (
-          <p className="notice" role="status">
-            If the person was under 18, please also use{" "}
-            <a href="https://takeitdown.ncmec.org" {...ext}>
-              Take It Down
-            </a>
-            , a free service made for this. In India you can call Childline on <a href="tel:1098">1098</a> or the cyber
-            crime helpline on <a href="tel:1930">1930</a>.
-          </p>
-        )}
       </div>
 
       <div className="panel">
         <div className="step">Step 3 · Good-faith statement</div>
         <h2 className="panel-title">Confirm and open your case</h2>
         <div className="choices">
-          <Check checked={depicted} onChange={setDepicted}>
+          <Choice type="checkbox" checked={depicted} onChange={setDepicted} required>
             I am the person shown in these images, or I'm authorised to act for them.
-          </Check>
-          <Check checked={intimate} onChange={setIntimate}>
-            The images are intimate.
-          </Check>
-          <Check checked={goodFaith} onChange={setGoodFaith}>
+          </Choice>
+          <Choice type="checkbox" checked={intimate} onChange={setIntimate} required>
+            The images are intimate, and everyone in them was 18 or older when they were taken.
+          </Choice>
+          <Choice type="checkbox" checked={goodFaith} onChange={setGoodFaith} required>
             I'm reporting in good faith and what I've said here is true.
-          </Check>
+          </Choice>
         </div>
         <details className="payload">
           <summary>What leaves your device</summary>
@@ -368,51 +366,4 @@ function useFingerprints() {
   }
 
   return { items, add, remove, notice, hashing: items.some((i) => !i.hashed && !i.error) };
-}
-
-function Check({
-  checked,
-  onChange,
-  children,
-}: {
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  children: ReactNode;
-}) {
-  return (
-    <label className="choice">
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} required />
-      <span>{children}</span>
-    </label>
-  );
-}
-
-function Radio<T extends string>({
-  name,
-  value,
-  current,
-  onChange,
-  required,
-  children,
-}: {
-  name: string;
-  value: T;
-  current: string;
-  onChange: (value: T) => void;
-  required?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <label className="choice">
-      <input
-        type="radio"
-        name={name}
-        value={value}
-        checked={current === value}
-        onChange={() => onChange(value)}
-        required={required}
-      />
-      <span>{children}</span>
-    </label>
-  );
 }

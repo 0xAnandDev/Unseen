@@ -8,10 +8,14 @@ export interface AttestationRow {
 
 const yesNo = (v: boolean) => (v ? "Yes" : "No");
 
-/** Every answer, in the order /intake asks them. */
+/** Every answer they gave. */
 export function attestationRows(a: Attestation): AttestationRow[] {
   return [
     { question: "Shared without consent", answer: a.shared_without_consent ? "Yes" : "Not yet: threatened or feared" },
+    {
+      question: "Being threatened when the case was opened",
+      answer: a.active_threat === null ? "Not asked" : yesNo(a.active_threat),
+    },
     {
       question: "18 or older when the images were taken",
       answer: a.is_over_18_when_taken === null ? "Not sure" : yesNo(a.is_over_18_when_taken),

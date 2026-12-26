@@ -145,18 +145,20 @@ export const checkUploads = (hashes: string[]) =>
 export type CaseStatus = "submitted" | "pending_review" | "approved" | "rejected" | "withdrawn" | "expired";
 
 /** The attestation wording shown on /intake. Change it together with ATTESTATION_VERSIONS in the API. */
-export const ATTESTATION_VERSION = "2026-12-v1";
+export const ATTESTATION_VERSION = "2027-01-v1";
 /** Most fingerprints the API takes in one case. */
 export const MAX_HASHES_PER_CASE = 10;
 
 export interface Attestation {
   version: string;
   is_depicted_or_authorized: boolean;
-  /** null = not sure. */
+  /** Always true from this site. null = not sure, only in cases opened with 2026-12-v1. */
   is_over_18_when_taken: boolean | null;
   content_is_intimate: boolean;
   /** false = threatened, not (yet) shared. */
   shared_without_consent: boolean;
+  /** Someone was making threats when the case was opened. null = not asked (2026-12-v1). */
+  active_threat: boolean | null;
   good_faith: boolean;
 }
 

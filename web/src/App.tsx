@@ -4,6 +4,7 @@ import { BrowserRouter, Outlet, Route, Routes, useLocation } from "react-router"
 import { CaseSessionProvider } from "./case/CaseSession";
 import { Footer } from "./components/Footer";
 import { Nav } from "./components/Nav";
+import { QuickExit } from "./components/QuickExit";
 import { HealthProvider } from "./health";
 import Case from "./pages/Case";
 import Docs from "./pages/Docs";
@@ -29,12 +30,17 @@ function ScrollManager() {
   return null;
 }
 
+/** Pages where someone may need to leave in a hurry. */
+const QUICK_EXIT_PAGES = ["/intake", "/case"];
+
 function Layout() {
+  const path = useLocation().pathname.replace(/\/+$/, "").toLowerCase();
   return (
     <>
       <a className="skip-link" href="#main">
         Skip to content
       </a>
+      {QUICK_EXIT_PAGES.includes(path) && <QuickExit />}
       <ScrollManager />
       <Nav />
       <main id="main">
