@@ -147,11 +147,12 @@ async fn open_case(app: &Router, hash_count: usize) -> Case {
     let hashes: Vec<String> = (0..hash_count).map(|_| random_hash()).collect();
     let body = json!({
         "attestation": {
-            "version": "2026-12-v1",
+            "version": "2027-01-v1",
             "is_depicted_or_authorized": true,
-            "is_over_18_when_taken": null,
+            "is_over_18_when_taken": true,
             "content_is_intimate": true,
             "shared_without_consent": true,
+            "active_threat": true,
             "good_faith": true,
         },
         "hashes": hashes,
@@ -461,8 +462,9 @@ async fn the_queue_lists_waiting_cases_oldest_first_without_secrets() {
     assert_eq!(item["hash_count"], 3);
     assert_eq!(item["has_complaint"], true);
     assert_eq!(all[b[0]]["has_complaint"], false);
-    assert_eq!(item["attestation"]["version"], "2026-12-v1");
-    assert_eq!(item["attestation"]["is_over_18_when_taken"], Value::Null);
+    assert_eq!(item["attestation"]["version"], "2027-01-v1");
+    assert_eq!(item["attestation"]["is_over_18_when_taken"], true);
+    assert_eq!(item["attestation"]["active_threat"], true);
     assert_eq!(item["attestation"]["good_faith"], true);
     assert!(item["created_at"].is_string() && item["status_changed_at"].is_string());
     let text = item.to_string();

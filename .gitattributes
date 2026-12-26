@@ -1,0 +1,2 @@
+# Keep SQL migrations LF everywhere so sqlx checksums match on Windows and Linux CI.
+api/migrations/*.sql text eol=lf
