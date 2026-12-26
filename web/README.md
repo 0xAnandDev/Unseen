@@ -28,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # hashing, demo timeline, /docs reader, API client and case helpers (49 tests)
+npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier (61 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -58,7 +58,8 @@ Open `/sandbox`.
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
 | `/sandbox` | The live demo, in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
 | `/intake` | File a case: agree to the **Before you begin** terms, fingerprint 1 to 10 images on the device, answer the good-faith statement, get a case number and one-time PIN (copy them or download them as a text file) |
-| `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in |
+| `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF** |
+| `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review, open one, approve it or reject it with a reason |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
 | `/privacy` | The zero-image, zero-PII policy in plain English |
 | anything else | Not-found page |
@@ -69,7 +70,11 @@ signs out. Incident details being typed are kept the same way: they survive the
 session running out, but not a reload or signing out (the site asks first). A new PIN also stays in memory until the person says they saved it, and
 the browser asks before the tab is closed with an unsaved one.
 
-Without a connection, `/docs`, `/intake`, `/case` and the sandbox tabs that need the
+The reviewer session (`src/review/ReviewerSession.tsx`) is also in memory only, and
+separate from the case session. It belongs to the `/review` page alone, so going to
+another page signs the reviewer out.
+
+Without a connection, `/docs`, `/intake`, `/case`, `/review` and the sandbox tabs that need the
 API show `OfflineState.tsx` instead. Anything already typed or picked is kept, and
 fingerprinting and comparing in `/sandbox` keep working.
 
@@ -83,12 +88,15 @@ its own not-found page. `nginx.conf` does the same for Docker.
 |---|---|
 | `src/lib/pdq.ts` | The hash itself: greyscale, blur, shrink to 64 x 64, DCT, 256 bits. Pure maths, no network. |
 | `src/lib/hashImage.ts` | Reads the picked file into pixels with an invisible canvas, then calls `pdq.ts`. |
-| `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers, a case's number and PIN (or ID and key), and the incident details a person saves. |
+| `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers, a case's number and PIN (or ID and key), and the incident details a person saves; for reviewers, their ID, the reviewer key and their decisions. |
 | `src/lib/complaint.ts` | The incident details form: checks, character counts, and turning it into the API's `Complaint`. |
 | `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status. |
+| `src/lib/attestation.ts` | The good-faith answers in words, for the reviewer console and the printed dossier. |
+| `src/lib/review.ts` | Reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
-| `src/pages/` | `Home`, `Intake`, `Case`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
-| `src/case/` | The case pages' parts: `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintSection.tsx` (incident details), `DossierPanel.tsx` (filing dossier), `PinCard.tsx`. |
+| `src/pages/` | `Home`, `Intake`, `Case`, `Review`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
+| `src/case/` | The case pages' parts: `BeforeYouBegin.tsx` (terms before filing), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintSection.tsx` (incident details), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |
+| `src/review/` | The reviewer console: `ReviewerSession.tsx` (in-memory session), `ReviewerSignIn.tsx`, `Console.tsx` (queue), `CasePanel.tsx` (one case, approve and reject). |
 | `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
 | `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
 | `src/components/` | Logo, nav, footer, social button, offline state, accordion, tabs, hero backdrop, reveal animation. |

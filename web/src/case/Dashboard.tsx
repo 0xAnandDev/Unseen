@@ -331,7 +331,7 @@ function Action({ title, text, children }: { title: string; text: string; childr
 }
 
 /** The second step of an action that can't be undone. Focus starts on the way out. */
-function Confirm({
+export function Confirm({
   question,
   yes,
   busy,

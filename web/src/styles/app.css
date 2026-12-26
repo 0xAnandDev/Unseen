@@ -82,12 +82,11 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 /* ============ Nav ============ */
 .nav {
   position: fixed; inset: 0 0 auto; z-index: 50; height: var(--nav-h);
-  color: var(--ink); background: rgba(255, 255, 255, 0.92); border-bottom: 1px solid var(--line);
-  backdrop-filter: saturate(1.4) blur(14px); -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  color: var(--ink); background: var(--white); border-bottom: 1px solid var(--line);
   transition: background-color 0.28s var(--ease), border-color 0.28s var(--ease), color 0.28s var(--ease);
 }
-.nav.is-clear { color: var(--white); background: transparent; border-bottom-color: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
-.nav.is-open { color: var(--white); background: var(--ink); border-bottom-color: var(--on-dark-line); backdrop-filter: none; -webkit-backdrop-filter: none; }
+.nav.is-clear { color: var(--white); background: transparent; border-bottom-color: transparent; }
+.nav.is-open { color: var(--white); background: var(--ink); border-bottom-color: var(--on-dark-line); }
 .nav-inner { height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
 .nav-logo { text-decoration: none; flex: none; }
 .nav-links { display: flex; gap: clamp(18px, 2vw, 32px); }
@@ -641,3 +640,55 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .panel .dossier-head h3 { font-size: 18px; }
 .ncrp-text { margin-top: 12px; padding: 18px 20px; border-radius: var(--r-card); background: var(--stone); line-height: 1.65; overflow-wrap: anywhere; }
 .ncrp-text mark, .notice mark { background: none; color: inherit; text-decoration: underline; text-decoration-style: dotted; text-decoration-color: var(--grey-2); text-underline-offset: 4px; }
+
+/* ============ Reviewer console (/review) ============ */
+.review-heading:focus { outline: none; }
+.review-scroll { margin-top: 24px; overflow-x: auto; }
+.review-table { width: 100%; min-width: 680px; border-collapse: collapse; font-size: 14px; text-align: left; }
+.review-table thead th { padding: 0 16px 10px 0; font-size: 13px; font-weight: 400; color: var(--grey-2); border-bottom: 1px solid var(--line); }
+.review-table tbody th, .review-table td { padding: 14px 16px 14px 0; font-weight: 400; color: var(--grey-1); border-bottom: 1px solid var(--line); }
+.review-table tbody tr { position: relative; }
+.review-table tbody tr:hover > * { background: var(--stone); }
+.review-open { padding: 0; border: 0; background: none; font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--ink); white-space: nowrap; cursor: pointer; text-decoration: underline; text-decoration-color: var(--grey-3); text-underline-offset: 4px; }
+/* The whole row opens the case; the button is what the keyboard and screen readers use. */
+.review-open::after { content: ""; position: absolute; inset: 0; }
+.review-open:hover { text-decoration-color: currentColor; }
+.review-open:disabled { cursor: progress; }
+.review-table .review-flag { color: var(--bad); font-weight: 600; }
+.review-empty { margin-top: 24px; padding: 40px 20px; border-radius: var(--r-card); background: var(--stone); text-align: center; color: var(--grey-1); }
+.review-back { margin-bottom: 28px; }
+.review-block { margin-top: 40px; }
+.review-block h3 { font-size: 18px; }
+.review-block .complaint-read { margin-top: 16px; }
+.review-hashes { margin: 16px 0 0; padding: 0; list-style: none; }
+.review-hashes li { padding: 12px 0; border-top: 1px solid var(--line); }
+.review-hashes code { font-size: 13px; overflow-wrap: anywhere; }
+.review-confirm { margin-top: 16px; }
+.review-confirm .confirm-question { margin-bottom: 14px; font-weight: 500; }
+.review-reject { margin-top: 16px; }
+
+/* ============ Printed dossier (/case) ============ */
+.print-dossier { display: none; }
+@page { margin: 18mm 16mm; }
+@media print {
+  body:has(> .print-dossier) > :not(.print-dossier) { display: none !important; }
+  .print-dossier { display: block; color: #000; font-size: 10.5pt; line-height: 1.5; }
+  .print-dossier header { padding-bottom: 12pt; border-bottom: 1.5pt solid #000; }
+  .print-dossier header p, .print-small, .print-dossier footer { font-size: 9pt; color: #444; }
+  .print-dossier h1 { margin: 6pt 0; font-size: 20pt; line-height: 1.2; letter-spacing: -0.02em; font-weight: 500; }
+  .print-dossier section { margin-top: 18pt; }
+  .print-dossier h2 { margin-bottom: 6pt; font-size: 12pt; font-weight: 600; break-after: avoid; }
+  /* A real table: every row is as tall as its tallest cell, however the label wraps. */
+  .print-dossier table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  .print-dossier tr { break-inside: avoid; }
+  .print-dossier th, .print-dossier td { padding: 5pt 0; border-top: 0.5pt solid #bbb; vertical-align: top; text-align: left; line-height: 1.5; overflow-wrap: anywhere; }
+  .print-dossier th { width: 56mm; padding-right: 6mm; font-weight: 400; color: #444; }
+  .print-dossier td { white-space: pre-wrap; }
+  .print-text { white-space: pre-wrap; overflow-wrap: anywhere; orphans: 3; widows: 3; }
+  .print-small { margin-top: 4pt; }
+  .print-hashes { margin: 6pt 0 0; padding-left: 16pt; }
+  .print-hashes li { padding: 4pt 0; break-inside: avoid; }
+  .print-hashes code { display: block; font-size: 9pt; overflow-wrap: anywhere; }
+  .print-hashes span { font-size: 9pt; color: #444; }
+  .print-dossier footer { margin-top: 20pt; padding-top: 8pt; border-top: 0.5pt solid #bbb; break-inside: avoid; }
+}

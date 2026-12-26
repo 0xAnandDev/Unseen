@@ -26,6 +26,7 @@ export function Footer() {
               <li><Link to="/#how">How it works</Link></li>
               <li><Link to="/sandbox">Sandbox</Link></li>
               <li><Link to="/#faq">FAQ</Link></li>
+              <li><Link to="/review">Reviewer portal</Link></li>
             </ul>
           </div>
           <div>
