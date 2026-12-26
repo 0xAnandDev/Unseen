@@ -43,7 +43,7 @@ export function SignIn() {
     }
     setBusy(true);
     try {
-      start(await startCaseSession(number, cleanPin));
+      start(number, await startCaseSession(number, cleanPin));
     } catch (err) {
       setBusy(false);
       if (err instanceof ApiError && err.status === 429 && err.retryAfter !== null) {

@@ -1542,7 +1542,7 @@
         "properties": {
           "version": {
             "type": "string",
-            "description": "The wording the person was shown: `2027-01-v1`, or `2026-12-v1` from older pages.",
+            "description": "The wording the person was shown. Only `2027-01-v1` is accepted.",
             "example": "2027-01-v1"
           },
           "is_depicted_or_authorized": {
@@ -1554,7 +1554,7 @@
               "boolean",
               "null"
             ],
-            "description": "Must be `true` with `2027-01-v1`. With `2026-12-v1`, `null` = not sure."
+            "description": "Must be `true`: this service takes no images of anyone who was, or may have been, under 18."
           },
           "content_is_intimate": {
             "type": "boolean"
@@ -1568,7 +1568,7 @@
               "boolean",
               "null"
             ],
-            "description": "Someone is threatening the person or demanding something right now. Required with\n`2027-01-v1`, not accepted with `2026-12-v1`, which didn't ask."
+            "description": "Someone is threatening the person or demanding something right now. Required."
           },
           "good_faith": {
             "type": "boolean",

@@ -38,7 +38,7 @@ export function Dashboard({ session }: { session: Session }) {
   const [busy, setBusy] = useState<Busy>("refresh");
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [tab, setTab] = useState<CaseTab>("manage");
+  const [tab, setTab] = useState<CaseTab>(complaintDraft?.dirty ? "incident" : "manage"); // unsaved typing first
   // Goes up with every refresh, so the complaint is read again too.
   const [version, setVersion] = useState(0);
   const complaint = useComplaint(details?.case_id ?? null, version);
@@ -100,7 +100,7 @@ export function Dashboard({ session }: { session: Session }) {
         const next = await withToken(rotateMyPin);
         // The PIN first: it can't be fetched again.
         setOneTimePin({ kind: "rotated", caseNumber, pin: next.recovery_pin });
-        start(next);
+        start(caseNumber, next);
         setDetails((d) => (d ? { ...d, pin_rotated_at: next.pin_rotated_at } : d));
         return null;
       } catch (e) {

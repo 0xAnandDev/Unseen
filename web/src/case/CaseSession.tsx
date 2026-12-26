@@ -1,19 +1,37 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from "react";
 import { ApiError, type CaseSessionToken } from "../lib/api";
 import type { ComplaintForm } from "../lib/complaint";
+import { useIntakeDraft, type IntakeDraft } from "./useIntakeDraft";
 
 export interface Session {
+  /** The case it belongs to. */
+  caseNumber: string;
   token: string;
   /** By this device's clock, in ms. */
   expiresAt: number;
 }
 
 /** A case number and PIN the API will never show again. */
-export interface OneTimePin {
-  kind: "opened" | "rotated";
-  caseNumber: string;
-  pin: string;
-}
+export type OneTimePin = { caseNumber: string; pin: string } & (
+  | { kind: "rotated" }
+  | {
+      kind: "opened";
+      caseId: string;
+      /** Incident details typed on /intake. "waiting" ones are in `complaintDraft` until they are saved. */
+      details: "none" | "waiting" | "saved";
+    }
+);
 
 /** Incident details being typed. */
 export interface ComplaintDraft {
@@ -29,20 +47,22 @@ interface CaseSessionValue {
   session: Session | null;
   /** Why the last session ended, when it wasn't by signing out. */
   ended: Ended;
-  start: (token: CaseSessionToken) => void;
+  start: (caseNumber: string, token: CaseSessionToken) => void;
   signOut: () => void;
   /** Runs a call with the current token. A refused token ends the session. */
   withToken: <T>(action: (token: string) => Promise<T>) => Promise<T>;
   /** Kept until the person says they saved it, so changing page or a session ending can't lose it. */
   oneTimePin: OneTimePin | null;
-  setOneTimePin: (pin: OneTimePin | null) => void;
+  setOneTimePin: Dispatch<SetStateAction<OneTimePin | null>>;
   /**
    * In memory only, like the token. Outlives an expired session, so 15 minutes of
    * writing isn't lost: it comes back after signing in to the same case.
    */
   complaintDraft: ComplaintDraft | null;
   setComplaintDraft: (draft: ComplaintDraft | null) => void;
-  /** For Quick exit: drops the session, PIN and draft, and lets the tab close without a question. */
+  /** What was given on /intake so far. */
+  intake: IntakeDraft;
+  /** For Quick exit: drops the session, PIN, drafts and picked images, and lets the tab close without a question. */
   forgetEverything: () => void;
 }
 
@@ -57,6 +77,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   const [ended, setEnded] = useState<Ended>(null);
   const [oneTimePin, setOneTimePin] = useState<OneTimePin | null>(null);
   const [complaintDraft, setComplaintDraft] = useState<ComplaintDraft | null>(null);
+  const intake = useIntakeDraft();
   // The newest session, for calls that finish after it changed.
   const current = useRef<Session | null>(null);
 
@@ -67,7 +88,8 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const start = useCallback(
-    (t: CaseSessionToken) => replace({ token: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 }, null),
+    (caseNumber: string, t: CaseSessionToken) =>
+      replace({ caseNumber, token: t.access_token, expiresAt: Date.now() + t.expires_in * 1000 }, null),
     [replace],
   );
   const signOut = useCallback(() => {
@@ -108,7 +130,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
 
   // Ask before closing or reloading the tab while a PIN or typed details haven't been saved.
   const leaving = useRef(false);
-  const unsaved = oneTimePin !== null || complaintDraft?.dirty === true;
+  const unsaved = oneTimePin !== null || complaintDraft?.dirty === true || intake.typed;
   useEffect(() => {
     if (!unsaved) return;
     const warn = (e: BeforeUnloadEvent) => {
@@ -118,12 +140,14 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("beforeunload", warn);
   }, [unsaved]);
 
+  const { reset: resetIntake } = intake;
   const forgetEverything = useCallback(() => {
     leaving.current = true; // now, because the listener above is only removed after the next render
     replace(null, null);
     setOneTimePin(null);
     setComplaintDraft(null);
-  }, [replace]);
+    resetIntake();
+  }, [replace, resetIntake]);
 
   const value = useMemo(
     () => ({
@@ -136,9 +160,10 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
       setOneTimePin,
       complaintDraft,
       setComplaintDraft,
+      intake,
       forgetEverything,
     }),
-    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft, forgetEverything],
+    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft, intake, forgetEverything],
   );
   return <CaseSessionContext.Provider value={value}>{children}</CaseSessionContext.Provider>;
 }

@@ -1,5 +1,8 @@
-import { useEffect, useRef, type FormEvent } from "react";
+import type { FormEvent } from "react";
+import { Link } from "react-router";
 import { Choice } from "../components/Choice";
+import { BeforeYouBegin } from "./BeforeYouBegin";
+import { StepHead } from "./StepHead";
 import { COUNTRIES, nextStep, THREAT_HELP, under18Help, type Country, type HelpLink, type SafetyAnswers } from "../lib/safety";
 
 const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
@@ -12,7 +15,7 @@ export function HelpAnchor({ help }: { help: HelpLink }) {
   );
 }
 
-/** The first thing on /intake, before the terms and long before any image. Nothing here is sent. */
+/** The first step of /intake: the questions, then the terms, before any image. Nothing here is sent. */
 export function SafetyQuestions({
   answers,
   onChange,
@@ -30,10 +33,12 @@ export function SafetyQuestions({
     if (nextStep(answers) !== "unanswered") onContinue();
   }
 
+  // The terms are for opening a case, so they go away when these answers lead to other help.
+  const elsewhere = under18 === "yes" || under18 === "unsure";
+
   return (
     <form className="panel" onSubmit={onSubmit}>
-      <div className="step">Before you begin</div>
-      <h2 className="panel-title">First, three quick questions</h2>
+      <StepHead step="safety">First, three quick questions</StepHead>
       <p className="panel-intro">
         They make sure you get the right help. Your answers stay on this page until you choose to open a case, and your
         country is never sent.
@@ -76,11 +81,20 @@ export function SafetyQuestions({
         </Choice>
       </fieldset>
       <div role="status">{threat === "yes" && <ThreatAdvice answers={answers} />}</div>
+      {!elsewhere && <BeforeYouBegin />}
       <div className="row intake-submit">
         <button type="submit" className="btn primary">
-          Continue
+          {elsewhere ? "Continue" : "Agree & continue"}
         </button>
+        {!elsewhere && (
+          <Link to="/privacy" className="text-link">
+            Read the privacy policy
+          </Link>
+        )}
       </div>
+      <p className="note">
+        Already have a case? <Link to="/case">Check it here</Link>.
+      </p>
     </form>
   );
 }
@@ -110,20 +124,18 @@ function ThreatAdvice({ answers: { country, under18 } }: { answers: SafetyAnswer
 
 /** Where the flow ends when someone shown was, or may have been, under 18. */
 export function Under18Help({ answers, onBack }: { answers: SafetyAnswers; onBack: () => void }) {
-  const title = useRef<HTMLHeadingElement>(null);
-  useEffect(() => title.current?.focus({ preventScroll: true }), []);
   const { country, threat } = answers;
   if (!country) return null;
   return (
     <div className="panel">
       <div className="step">The right help for this</div>
-      <h2 className="panel-title" ref={title} tabIndex={-1}>
+      <h2 className="panel-title" data-step-title tabIndex={-1}>
         These services can help you better than we can
       </h2>
       <p className="panel-intro">
         Images of anyone under 18 need a specialist service, so Unseen can't open a case for them.
-        {answers.under18 === "unsure" && " If you're not sure, start here too."} No image was opened and none of your
-        answers were sent to us. This isn't your fault, and asking for help is the right thing to do.
+        {answers.under18 === "unsure" && " If you're not sure, start here too."} None of your images or answers
+        were sent to us. This isn't your fault, and asking for help is the right thing to do.
       </p>
       <ul className="help-list">
         {under18Help(country).map((h) => (

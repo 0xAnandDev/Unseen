@@ -309,10 +309,8 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .terms { list-style: none; margin: 28px 0 0; padding: 0; border-top: 1px solid var(--line); }
 .terms li { display: flex; gap: 16px; padding: 20px 0; border-bottom: 1px solid var(--line); }
 .terms svg { flex: none; margin-top: 4px; }
-.panel .terms h3 { font-size: 16px; letter-spacing: -0.005em; }
+.panel .terms h4 { font-size: 16px; letter-spacing: -0.005em; }
 .terms p { margin-top: 4px; color: var(--grey-1); font-size: 15px; }
-.terms-actions { margin-top: 28px; gap: 20px; }
-.case-section:focus { outline: none; }
 
 /* ============ Sandbox ============ */
 .sandbox-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; flex-wrap: wrap; }
@@ -572,9 +570,29 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .panel .help-list h3 { font-size: 16px; }
 .help-list p { margin: 4px 0 8px; font-size: 15px; color: var(--grey-1); }
 .help-list a { font-weight: 500; text-decoration: underline; text-underline-offset: 3px; }
+.wizard-bar { display: flex; gap: 6px; margin: 4px 0 20px; }
+.wizard-bar i { flex: 1; height: 3px; border-radius: 2px; background: var(--line); }
+.wizard-bar i.on { background: var(--ink); }
+[data-step-title]:focus { outline: none; }
+.intake-terms { margin-top: 36px; padding-top: 28px; border-top: 1px solid var(--line); }
+.intake-terms > h3 { font-size: 18px; }
+.check-part { margin-top: 28px; }
+.check-part + .check-part { padding-top: 28px; border-top: 1px solid var(--line); }
+.check-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.panel .check-part h3 { font-size: 18px; }
+.check-part .complaint-read { margin-top: 14px; }
+.check-skipped { margin-top: 12px; }
+.payload .note + pre { margin-top: 8px; }
+.send-calls { list-style: none; margin: 24px 0 0; padding: 0; font-size: 15px; }
+.send-calls li { display: flex; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
+.send-calls span { color: var(--grey-2); }
+.send-calls .done span { color: var(--ink); }
+.send-calls .failed span { color: var(--bad); }
 .intake-submit { margin-top: 28px; }
 .intake-submit .muted { font-size: 14px; }
 
+.panel:has(.pin-card) { scroll-margin-top: 96px; } /* clear of the nav */
+.panel-title + .pin-card { margin-top: 20px; }
 .pin-card { margin-top: 0; padding: clamp(18px, 3vw, 28px); }
 .panel .pin-card h3 { font-size: 20px; line-height: 1.35; }
 .pin-card h3:focus { outline: none; }

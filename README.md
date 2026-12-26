@@ -80,7 +80,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 | Route | Who it is for | What it does |
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
-| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Age, country and threat questions first (under 18 stops there, with links to the right help), then fingerprint 1 to 10 images on the device, confirm the good-faith statement, get a case number and PIN |
+| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images on the device; say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
 | [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF) |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue, approve or reject |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
@@ -249,7 +249,7 @@ The attestation (version `2027-01-v1`):
 }
 ```
 
-`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` must also be `true`: when someone shown was, or may have been, under 18, the answer is `422` with a pointer to [Take It Down](https://takeitdown.ncmec.org), and nothing is stored. `shared_without_consent: false` means threatened but not yet shared. `active_threat` (required) says whether someone is making threats right now; it is stored unencrypted, next to the other answers, so that urgent cases can be found without decrypting anything. The older `2026-12-v1` wording, without `active_threat` and with `null` allowed for age, is accepted until the website that sends `2027-01-v1` is live. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
+`is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` must also be `true`: when someone shown was, or may have been, under 18, the answer is `422` with a pointer to [Take It Down](https://takeitdown.ncmec.org), and nothing is stored. `shared_without_consent: false` means threatened but not yet shared. `active_threat` (required) says whether someone is making threats right now; it is stored unencrypted, next to the other answers, so that urgent cases can be found without decrypting anything. The older `2026-12-v1` wording, which allowed `null` for age, is refused with `422`; cases opened with it still work. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
 
 Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted.
 
@@ -411,6 +411,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 2, milestone 4: encrypted complaints, filing dossier with an NCRP format
 - [x] Phase 2, milestone 5: reviewer sessions, review queue, approval and rejection with webhooks
 - [x] Phase 3, milestone 1: Quick exit, and no cases for images of anyone under 18
+- [x] Phase 3, milestone 2: the whole filing in one `/intake` flow, from the first question to pending review
 
 </details>
 
