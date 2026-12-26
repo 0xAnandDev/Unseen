@@ -11,6 +11,7 @@ import Home from "./pages/Home";
 import Intake from "./pages/Intake";
 import NotFound from "./pages/NotFound";
 import Privacy from "./pages/Privacy";
+import Review from "./pages/Review";
 import Sandbox from "./pages/Sandbox";
 
 /** Scroll to the #hash target after a navigation, or to the top for a new page. */
@@ -55,6 +56,7 @@ export default function App() {
                 <Route index element={<Home />} />
                 <Route path="intake" element={<Intake />} />
                 <Route path="case" element={<Case />} />
+                <Route path="review" element={<Review />} />
                 <Route path="sandbox" element={<Sandbox />} />
                 <Route path="docs" element={<Docs />} />
                 <Route path="privacy" element={<Privacy />} />

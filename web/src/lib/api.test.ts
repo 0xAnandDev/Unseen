@@ -1,13 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  decideCase,
   getMyCase,
   getMyComplaint,
   getMyDossier,
+  getReviewCase,
+  getReviewQueue,
   openCase,
   rotateMyPin,
   saveMyComplaint,
   startCaseSession,
+  startReviewerSession,
   submitMyCase,
   withdrawMyCase,
   type Complaint,
@@ -107,6 +111,44 @@ describe("complaint endpoints", () => {
     expect(await failure(getMyComplaint("tok"))).toMatchObject({ status: 404 });
     answer(401, { error: "sign in again", code: "invalid_token" });
     expect(await failure(getMyComplaint("tok"))).toMatchObject({ status: 401 });
+  });
+});
+
+describe("reviewer endpoints", () => {
+  it("signs in with the ID and key in the body only", async () => {
+    const mock = answer(200, {});
+    await startReviewerSession("asha.r", "ab".repeat(32));
+    const [url, init] = mock.mock.calls[0];
+    expect(`${init.method} ${url}`).toBe("POST /api/auth/reviewer-session");
+    expect(JSON.parse(init.body as string)).toEqual({ reviewer_id: "asha.r", reviewer_key: "ab".repeat(32) });
+  });
+
+  it("reads the pending queue page by page, and one case, uncached", async () => {
+    const mock = answer(200, {});
+    await getReviewQueue("tok");
+    await getReviewQueue("tok", "17.UNS-1&x");
+    await getReviewCase("tok", "UNS-1");
+    expect(mock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/review/cases?status=pending_review",
+      "/api/review/cases?status=pending_review&cursor=17.UNS-1%26x",
+      "/api/review/cases/UNS-1",
+    ]);
+    for (const [, init] of mock.mock.calls) {
+      expect(init).toMatchObject({ method: "GET", cache: "no-store", headers: { authorization: "Bearer tok" } });
+    }
+  });
+
+  it("sends exactly the decision: the API refuses fields it doesn't know", async () => {
+    const mock = answer(200, {});
+    await decideCase("tok", "UNS-1", { decision: "approve" });
+    await decideCase("tok", "UNS-1", { decision: "reject", reason: "why" });
+    expect(mock.mock.calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([
+      { decision: "approve" },
+      { decision: "reject", reason: "why" },
+    ]);
+    const [url, init] = mock.mock.calls[0];
+    expect(`${init.method} ${url}`).toBe("POST /api/review/cases/UNS-1/decision");
+    expect(init.headers).toEqual({ authorization: "Bearer tok", "content-type": "application/json" });
   });
 });
 

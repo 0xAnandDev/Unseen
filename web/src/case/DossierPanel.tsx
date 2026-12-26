@@ -4,6 +4,7 @@ import { splitNarrative } from "../lib/complaint";
 import { saveFile } from "../lib/saveFile";
 import { CopyButton } from "../sandbox/CopyButton";
 import { errorText, useCaseSession } from "./CaseSession";
+import { DossierPrint } from "./DossierPrint";
 import type { ComplaintState } from "./useComplaint";
 
 const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
@@ -169,6 +170,9 @@ function Ready({ dossier }: { dossier: NcrpDossier }) {
         <button type="button" className="btn" onClick={download}>
           Download dossier (.json)
         </button>
+        <button type="button" className="btn" onClick={() => window.print()}>
+          Print / Save as PDF
+        </button>
       </div>
       <p className={copy === "failed" ? "error" : "success"} role="status">
         {copy === "copied" && "Copied. Paste it into the portal's incident description."}
@@ -179,9 +183,13 @@ function Ready({ dossier }: { dossier: NcrpDossier }) {
         it will accept every text or file, so check the result there before you submit.
       </p>
       <p className="note">
-        The .json file holds everything you saved, readable by anyone who opens it. Keep it somewhere only you can reach,
-        and don't leave it on a shared device. It lists your images' fingerprints, never the images.
+        For a PDF, choose <b>Save as PDF</b> as the printer in the window that opens.
       </p>
+      <p className="note">
+        The .json file and the PDF hold everything you saved, readable by anyone who opens them. Keep them somewhere only
+        you can reach, and don't leave them on a shared device. They list your images' fingerprints, never the images.
+      </p>
+      <DossierPrint dossier={dossier} />
     </>
   );
 }

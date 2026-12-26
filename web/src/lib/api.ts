@@ -1,7 +1,8 @@
 /**
  * Calls to the Rust API. Photos are never sent: only 64-character hashes, the
  * answers on the intake form, the case number and PIN (or key) of a case, and the
- * incident details a person chooses to save with their case.
+ * incident details a person chooses to save with their case. Reviewers send their ID,
+ * the reviewer key and their decisions.
  *
  * In development, Vite forwards /api and /health to http://localhost:8080
  * (see vite.config.ts), so the browser thinks it is talking to its own
@@ -338,3 +339,91 @@ export const getMyComplaint = (token: string): Promise<SavedComplaint | null> =>
 /** GET /api/cases/me/dossier: the case as one document, with the fields for cybercrime.gov.in. */
 export const getMyDossier = (token: string) =>
   call<NcrpDossier>("/api/cases/me/dossier?format=ncrp-in", bearer(token, "GET"));
+
+// ---------- Reviewer console ----------
+
+export interface ReviewerSessionToken extends CaseSessionToken {
+  /** As it will be recorded (lowercase). */
+  reviewer_id: string;
+}
+
+export type AttestationRecord = Attestation & { attested_at: string };
+
+/** A case in the queue: no fingerprints and no complaint text. */
+export interface QueuedCase {
+  case_number: string;
+  status: CaseStatus;
+  created_at: string;
+  /** For pending_review: when it was sent for review. */
+  status_changed_at: string;
+  hash_count: number;
+  has_complaint: boolean;
+  attestation: AttestationRecord;
+}
+
+export interface ReviewQueue {
+  cases: QueuedCase[];
+  next_cursor: string | null;
+}
+
+/** The complaint without place, delay reason and suspect, which the API leaves out for reviewers. */
+export interface ComplaintSummary {
+  category: ComplaintCategory;
+  sub_category: string | null;
+  incident_at: string;
+  platforms: ComplaintPlatform[];
+  narrative: string;
+  anonymous: boolean;
+  has_suspect_details: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewCase {
+  case_id: string;
+  case_number: string;
+  status: CaseStatus;
+  created_at: string;
+  status_changed_at: string;
+  hashes: string[];
+  attestation: AttestationRecord;
+  complaint: ComplaintSummary | null;
+  /** null while the case waits. */
+  review: { reviewed_by: string; reviewed_at: string; reason: string | null } | null;
+}
+
+export type DecisionRequest = { decision: "approve" } | { decision: "reject"; reason: string };
+
+export interface DecisionReceipt {
+  case_number: string;
+  status: CaseStatus;
+  reviewed_by: string;
+  reviewed_at: string;
+  webhooks_queued: number;
+}
+
+/** POST /api/auth/reviewer-session: trade a reviewer ID and the shared key for a 15-minute token. */
+export const startReviewerSession = (reviewerId: string, reviewerKey: string) =>
+  call<ReviewerSessionToken>("/api/auth/reviewer-session", {
+    ...json({ reviewer_id: reviewerId, reviewer_key: reviewerKey }),
+    cache: "no-store",
+  });
+
+/** GET /api/review/cases: one page of cases waiting for review, longest waiting first. */
+export const getReviewQueue = (token: string, cursor: string | null = null) =>
+  call<ReviewQueue>(
+    `/api/review/cases?status=pending_review${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`,
+    bearer(token, "GET"),
+  );
+
+/** GET /api/review/cases/{case_number}. Every call is written to the audit log. */
+export const getReviewCase = (token: string, caseNumber: string) =>
+  call<ReviewCase>(`/api/review/cases/${encodeURIComponent(caseNumber)}`, bearer(token, "GET"));
+
+/** POST /api/review/cases/{case_number}/decision. 409 if the case isn't waiting any more. */
+export const decideCase = (token: string, caseNumber: string, decision: DecisionRequest) =>
+  call<DecisionReceipt>(`/api/review/cases/${encodeURIComponent(caseNumber)}/decision`, {
+    ...json(decision),
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    cache: "no-store",
+  });

@@ -20,7 +20,7 @@ export default function Privacy() {
             </h1>
             <p className="lede">
               This is a plain-English description of what Unseen does with data, written from what the code actually
-              does. Last updated 25 December 2026.
+              does. Last updated 26 December 2026.
             </p>
           </Reveal>
         </div>
@@ -78,8 +78,12 @@ export default function Privacy() {
               <li>
                 <strong>Your incident details</strong>, only if you add them to a case: what happened and when, where,
                 the platforms and links, and anything you choose to say about the person who did it. They are encrypted
-                with AES-256-GCM before they are stored and never written to our logs. They are decrypted when you open
-                your case or prepare your filing dossier.
+                with AES-256-GCM before they are stored and never written to our logs. They are decrypted
+                only when you open your case or prepare your filing dossier, or when a reviewer opens a case you have sent
+                for review. The reviewer sees a summary: the kind of incident, when it happened, the platforms and links,
+                and what you wrote about what happened. It leaves out your location, your reason for any delay and what
+                you wrote about the person who did it. Every sign-in to your case, every dossier you prepare and every
+                time a reviewer opens your case is recorded in the audit log.
               </li>
               <li>
                 <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.
@@ -121,8 +125,10 @@ export default function Privacy() {
 
             <h2>Who we share it with</h2>
             <p>
-              Fingerprints of sandbox cases are sent only to the demo platform that runs alongside this site, over
-              signed webhooks. Nothing is sold or shared with anyone else, and the site has no analytics or advertising
+              Fingerprints are sent to partner platforms over signed webhooks in two situations: straight away for
+              sandbox cases, and for cases you file yourself only once a reviewer has approved them. For now the only
+              partner platform is the demo platform that runs alongside this site. Your answers and incident details are
+              never sent to a platform. Nothing is sold or shared with anyone else, and the site has no analytics or advertising
               trackers. Fonts are served from this site, not from a third party.
             </p>
             <p>
