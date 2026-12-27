@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import type { Attestation, ReviewCase } from "./api";
+import type { Attestation, QueuedCase, ReviewCase, TriageBand, TriageReason } from "./api";
 import { attestationRows, attestationSummary } from "./attestation";
-import { checkReviewerId, checkReviewerKey, conflictText, reasonProblem, receiptText } from "./review";
+import { rejectionText } from "./caseInfo";
+import {
+  checkReviewerId,
+  checkReviewerKey,
+  conflictText,
+  groupByBand,
+  mayShowMinor,
+  noteProblem,
+  receiptText,
+  REJECTIONS,
+  triageText,
+} from "./review";
 
 const attestation: Attestation = {
   version: "2027-01-v1",
@@ -25,12 +36,52 @@ describe("reviewer sign-in", () => {
   });
 });
 
-describe("rejection reason", () => {
-  it("must not be blank or over 1000 characters", () => {
-    expect(reasonProblem(" \n ")).not.toBeNull();
-    expect(reasonProblem(" not theirs ")).toBeNull();
-    expect(reasonProblem("😀".repeat(1000))).toBeNull();
-    expect(reasonProblem("a".repeat(1001))).toContain("1001");
+describe("rejecting", () => {
+  it("needs a note only for another reason, of at most 1000 characters", () => {
+    expect(noteProblem("other", " \n ")).not.toBeNull();
+    expect(noteProblem("other", " not theirs ")).toBeNull();
+    expect(noteProblem("possible_minor", "")).toBeNull();
+    expect(noteProblem("unclear", "😀".repeat(1000))).toBeNull();
+    expect(noteProblem("unclear", "a".repeat(1001))).toContain("1001");
+  });
+
+  it("is the only way out unless everyone was clearly 18 or older", () => {
+    expect(mayShowMinor(attestation)).toBe(false);
+    expect(mayShowMinor({ ...attestation, is_over_18_when_taken: false })).toBe(true);
+    expect(mayShowMinor({ ...attestation, is_over_18_when_taken: null })).toBe(true);
+  });
+
+  it("tells the person why, except for another reason", () => {
+    for (const { code } of REJECTIONS) {
+      if (code === "other") expect(rejectionText(code)).toBeNull();
+      else expect(rejectionText(code)).toContain("Nothing was sent");
+    }
+    for (const unknown of [null, undefined, "added_later", "constructor"]) expect(rejectionText(unknown)).toBeNull();
+  });
+});
+
+describe("the queue", () => {
+  const row = (case_number: string, band: TriageBand, ...reasons: TriageReason[]) =>
+    ({ case_number, triage: { band, reasons } }) as QueuedCase;
+
+  it("is grouped by band without changing the order inside one", () => {
+    const groups = groupByBand([
+      row("a", "active_threat", "waiting_over_48_hours"),
+      row("b", "active_threat", "active_threat"),
+      row("c", "other"),
+    ]);
+    expect(groups.map((g) => [g.band, g.cases.map((c) => c.case_number)])).toEqual([
+      ["active_threat", ["a", "b"]],
+      ["other", ["c"]],
+    ]);
+  });
+
+  it("says every reason for a band", () => {
+    expect(triageText({ band: "active_threat", reasons: ["active_threat", "waiting_over_48_hours"] })).toBe(
+      "Being threatened now, Waiting over 48 hours",
+    );
+    expect(triageText({ band: "possible_minor", reasons: ["age_not_sure"] })).toContain("Not sure");
+    expect(triageText({ band: "other", reasons: [] })).toBe("No urgent answer");
   });
 });
 

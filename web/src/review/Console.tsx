@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText, useSecondsLeft } from "../case/CaseSession";
-import { ApiError, getReviewCase, getReviewQueue, type QueuedCase, type ReviewCase } from "../lib/api";
+import {
+  ApiError,
+  getReviewCase,
+  getReviewQueue,
+  type QueuedCase,
+  type QueueSort,
+  type ReviewCase,
+} from "../lib/api";
 import { attestationSummary } from "../lib/attestation";
 import { formatCountdown } from "../lib/caseInfo";
+import { BANDS, groupByBand, mayShowMinor, triageText } from "../lib/review";
 import { CasePanel } from "./CasePanel";
 import { useReviewerSession, type ReviewerSession } from "./ReviewerSession";
 import { Time } from "./Time";
@@ -15,6 +23,7 @@ interface Message {
 export function Console({ session }: { session: ReviewerSession }) {
   const { withToken, signOut } = useReviewerSession();
   const [cases, setCases] = useState<QueuedCase[] | null>(null);
+  const [sort, setSort] = useState<QueueSort>("triage");
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState<null | "refresh" | "more">(null);
   const [queueError, setQueueError] = useState<string | null>(null);
@@ -31,7 +40,7 @@ export function Console({ session }: { session: ReviewerSession }) {
       setLoading(from === null ? "refresh" : "more");
       setQueueError(null);
       try {
-        const page = await withToken((token) => getReviewQueue(token, from));
+        const page = await withToken((token) => getReviewQueue(token, sort, from));
         if (mine !== latest.current) return;
         setCases((old) => {
           if (from === null || !old) return page.cases;
@@ -45,15 +54,23 @@ export function Console({ session }: { session: ReviewerSession }) {
         if (mine === latest.current) setLoading(null);
       }
     },
-    [withToken],
+    [withToken, sort],
   );
 
-  const started = useRef(false);
+  const loadedSort = useRef<QueueSort | null>(null);
   useEffect(() => {
-    if (started.current) return; // StrictMode runs effects twice in development
-    started.current = true;
+    if (loadedSort.current === sort) return; // StrictMode runs effects twice in development
+    loadedSort.current = sort;
     void load(null);
-  }, [load]);
+  }, [load, sort]);
+
+  function changeSort(next: QueueSort) {
+    if (next === sort) return;
+    // The list and its cursor belong to the other order.
+    setCases(null);
+    setCursor(null);
+    setSort(next);
+  }
 
   // The button that was pressed is gone after switching view, so move focus to the new one.
   const heading = useRef<HTMLHeadingElement>(null);
@@ -91,6 +108,29 @@ export function Console({ session }: { session: ReviewerSession }) {
     setMsg(message);
     void load(null);
   }
+
+  const row = (c: QueuedCase) => (
+    <tr key={c.case_number}>
+      <th scope="row">
+        <button
+          type="button"
+          className="review-open"
+          onClick={() => openCase(c.case_number)}
+          disabled={opening !== null}
+        >
+          {c.case_number}
+        </button>
+      </th>
+      <td className={mayShowMinor(c.attestation) ? "review-flag" : undefined}>
+        {sort === "oldest" && <b>{BANDS.find((b) => b.band === c.triage?.band)?.label}: </b>}
+        {triageText(c.triage)}
+      </td>
+      <td>{opening === c.case_number ? "Opening…" : <Time at={c.status_changed_at} />}</td>
+      <td>{c.hash_count}</td>
+      <td>{attestationSummary(c.attestation)}</td>
+      <td>{c.has_complaint ? "Attached, encrypted" : "None"}</td>
+    </tr>
+  );
 
   return (
     <div className="panel">
@@ -131,7 +171,25 @@ export function Console({ session }: { session: ReviewerSession }) {
           <h2 className="panel-title review-heading" ref={heading} tabIndex={-1}>
             Cases waiting for a decision
           </h2>
-          <p className="panel-intro">Longest waiting first. Opening a case is recorded in the audit log.</p>
+          <p className="panel-intro">
+            {sort === "triage"
+              ? "Most urgent first, and longest waiting first within each group. Everything here is based on what the person answered."
+              : "Longest waiting first, whatever the priority."}{" "}
+            Opening a case is recorded in the audit log.
+          </p>
+          <div className="row review-sort" role="group" aria-label="Order of the queue">
+            {(["triage", "oldest"] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                className={`btn small${s === sort ? " primary" : ""}`}
+                aria-pressed={s === sort}
+                onClick={() => changeSort(s)}
+              >
+                {s === "triage" ? "By priority" : "Oldest first"}
+              </button>
+            ))}
+          </div>
           {msg && (
             <p className={`notice${msg.ok ? "" : " bad"}`} role={msg.ok ? "status" : "alert"}>
               {msg.text}
@@ -152,34 +210,27 @@ export function Console({ session }: { session: ReviewerSession }) {
                 <thead>
                   <tr>
                     <th scope="col">Case number</th>
-                    <th scope="col">Opened</th>
+                    <th scope="col">Priority</th>
+                    <th scope="col">Sent for review</th>
                     <th scope="col">Hashes</th>
                     <th scope="col">Attestation</th>
                     <th scope="col">Complaint</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {cases.map((c) => (
-                    <tr key={c.case_number}>
-                      <th scope="row">
-                        <button
-                          type="button"
-                          className="review-open"
-                          onClick={() => openCase(c.case_number)}
-                          disabled={opening !== null}
-                        >
-                          {c.case_number}
-                        </button>
-                      </th>
-                      <td>{opening === c.case_number ? "Opening…" : <Time at={c.created_at} />}</td>
-                      <td>{c.hash_count}</td>
-                      <td className={c.attestation.is_over_18_when_taken === false ? "review-flag" : undefined}>
-                        {attestationSummary(c.attestation)}
-                      </td>
-                      <td>{c.has_complaint ? "Attached, encrypted" : "None"}</td>
-                    </tr>
-                  ))}
-                </tbody>
+                {sort === "triage" ? (
+                  groupByBand(cases).map((g) => (
+                    <tbody key={g.band}>
+                      <tr className="review-band">
+                        <th scope="rowgroup" colSpan={6}>
+                          {g.label}
+                        </th>
+                      </tr>
+                      {g.cases.map(row)}
+                    </tbody>
+                  ))
+                ) : (
+                  <tbody>{cases.map(row)}</tbody>
+                )}
               </table>
             </div>
           )}

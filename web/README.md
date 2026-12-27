@@ -28,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier, Quick exit, safety questions (71 tests)
+npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier, Quick exit, safety questions (83 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -58,8 +58,8 @@ Open `/sandbox`.
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
 | `/sandbox` | Developer and webhook pipeline demo (24-hour test cases, never reviewed or filed), in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
 | `/intake` | File a case in five steps: (1) the age, country and threat questions and the terms (under 18 or "not sure" ends there, with links to the right help and nothing sent), (2) fingerprint 1 to 10 images on the device, (3) what happened, optional, (4) check everything and confirm the good-faith statement, which opens the case, (5) save the case number and one-time PIN (copy them or download a text file), then one button signs in, saves the details and submits. A failed call can be tried again on its own |
-| `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF** |
-| `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review, open one, approve it or reject it with a reason |
+| `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF**. A rejected case says why; if someone shown may have been under 18, it links to Take It Down and to help in the person's country |
+| `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review in priority bands or oldest first, open one, approve it or reject it with a reason and an internal note. A case that may show someone under 18 can only be rejected |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
 | `/privacy` | The zero-image, zero-PII policy in plain English |
 | anything else | Not-found page |
@@ -94,11 +94,11 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers, a case's number and PIN (or ID and key), and the incident details a person saves; for reviewers, their ID, the reviewer key and their decisions. |
 | `src/lib/complaint.ts` | The incident details form: checks, character counts, and turning it into the API's `Complaint`. |
 | `src/lib/intake.ts` | The `/intake` wizard without its screens: the steps, the request that opens a case, and which calls are left after the PIN is saved. |
-| `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status. |
+| `src/lib/caseInfo.ts` | Reads typed case numbers and PINs, formats countdowns, words for each case status and rejection. |
 | `src/lib/attestation.ts` | The good-faith answers in words, for the reviewer console and the printed dossier. |
 | `src/lib/quickExit.ts` | Leaving in a hurry: Esc twice, blank the page, forget everything, replace it with a neutral site. |
 | `src/lib/safety.ts` | The questions before `/intake`, where each answer leads, and the help links per country. Check the links and phone numbers now and then. |
-| `src/lib/review.ts` | Reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
+| `src/lib/review.ts` | The review queue's bands and reasons in words, reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
 | `src/pages/` | `Home`, `Intake`, `Case`, `Review`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
 | `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (the terms in step 1), `ImagesStep.tsx`, `DetailsStep.tsx`, `CheckStep.tsx` and `KeyStep.tsx` (steps 2 to 5), `useIntakeDraft.ts` (what was entered so far), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintFields.tsx` (the incident details form, shared by both pages), `ComplaintSection.tsx` (the same on `/case`), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `PinCard.tsx`. |

@@ -1,11 +1,48 @@
-import type { FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { Choice } from "../components/Choice";
 import { BeforeYouBegin } from "./BeforeYouBegin";
 import { StepHead } from "./StepHead";
-import { COUNTRIES, nextStep, THREAT_HELP, under18Help, type Country, type HelpLink, type SafetyAnswers } from "../lib/safety";
+import {
+  COUNTRIES,
+  nextStep,
+  TAKE_IT_DOWN,
+  THREAT_HELP,
+  under18Help,
+  type Country,
+  type HelpLink,
+  type SafetyAnswers,
+} from "../lib/safety";
 
 const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
+
+function CountrySelect({
+  id,
+  label,
+  value,
+  onChange,
+  required,
+}: {
+  id: string;
+  label: string;
+  value: Country | "";
+  onChange: (country: Country | "") => void;
+  required?: boolean;
+}) {
+  return (
+    <div className="field safety-country">
+      <label htmlFor={id}>{label}</label>
+      <select id={id} value={value} onChange={(e) => onChange(e.target.value as Country | "")} required={required}>
+        <option value="">Choose a country</option>
+        {COUNTRIES.map((c) => (
+          <option key={c.value} value={c.value}>
+            {c.label}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
 
 export function HelpAnchor({ help }: { help: HelpLink }) {
   return (
@@ -55,22 +92,13 @@ export function SafetyQuestions({
           Not sure
         </Choice>
       </fieldset>
-      <div className="field safety-country">
-        <label htmlFor="safety-country">Which country are you in?</label>
-        <select
-          id="safety-country"
-          value={country}
-          onChange={(e) => set({ country: e.target.value as Country | "" })}
-          required
-        >
-          <option value="">Choose a country</option>
-          {COUNTRIES.map((c) => (
-            <option key={c.value} value={c.value}>
-              {c.label}
-            </option>
-          ))}
-        </select>
-      </div>
+      <CountrySelect
+        id="safety-country"
+        label="Which country are you in?"
+        value={country}
+        onChange={(country) => set({ country })}
+        required
+      />
       <fieldset className="choices">
         <legend>Is someone threatening you or demanding something right now?</legend>
         <Choice type="radio" name="threat" checked={threat === "yes"} onChange={() => set({ threat: "yes" })} required>
@@ -122,6 +150,58 @@ function ThreatAdvice({ answers: { country, under18 } }: { answers: SafetyAnswer
   );
 }
 
+function HelpList({ help }: { help: HelpLink[] }) {
+  return (
+    <ul className="help-list">
+      {help.map((h) => (
+        <li key={h.name}>
+          <h3>{h.name}</h3>
+          <p>{h.detail}</p>
+          <HelpAnchor help={h} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const ELSEWHERE = "Your local police or a children's helpline in your country can help too.";
+const NO_COPIES =
+  "Please don't send, post or make extra copies of the images, even as evidence. If you can, talk to an adult you trust.";
+
+/**
+ * The same help on /case, when a reviewer rejected the case as possibly showing someone under
+ * 18. The case doesn't hold a country, so it is asked here, and again not sent.
+ */
+export function Under18Referral() {
+  const [country, setCountry] = useState<Country | "">("");
+  return (
+    <div className="panel">
+      <div className="step">The right help for this</div>
+      <h2 className="panel-title">These services can help you better than we can</h2>
+      <p className="panel-intro">
+        They are made for images of anyone who was under 18, also if that was years ago. Asking for help is the right
+        thing to do.
+      </p>
+      <HelpList help={[TAKE_IT_DOWN]} />
+      <CountrySelect
+        id="referral-country"
+        label="Show help in your country too"
+        value={country}
+        onChange={setCountry}
+      />
+      <p className="note">Your country stays on this page. It isn't sent to us.</p>
+      <div aria-live="polite">
+        {country === "other" ? (
+          <p className="notice">{ELSEWHERE}</p>
+        ) : (
+          country && <HelpList help={under18Help(country).filter((h) => h !== TAKE_IT_DOWN)} />
+        )}
+      </div>
+      <p className="notice">{NO_COPIES}</p>
+    </div>
+  );
+}
+
 /** Where the flow ends when someone shown was, or may have been, under 18. */
 export function Under18Help({ answers, onBack }: { answers: SafetyAnswers; onBack: () => void }) {
   const { country, threat } = answers;
@@ -137,23 +217,10 @@ export function Under18Help({ answers, onBack }: { answers: SafetyAnswers; onBac
         {answers.under18 === "unsure" && " If you're not sure, start here too."} None of your images or answers
         were sent to us. This isn't your fault, and asking for help is the right thing to do.
       </p>
-      <ul className="help-list">
-        {under18Help(country).map((h) => (
-          <li key={h.name}>
-            <h3>{h.name}</h3>
-            <p>{h.detail}</p>
-            <HelpAnchor help={h} />
-          </li>
-        ))}
-      </ul>
-      {country === "other" && (
-        <p className="note">Your local police or a children's helpline in your country can help too.</p>
-      )}
+      <HelpList help={under18Help(country)} />
+      {country === "other" && <p className="note">{ELSEWHERE}</p>}
       {threat === "yes" && <ThreatAdvice answers={answers} />}
-      <p className="notice">
-        Please don't send, post or make extra copies of the images, even as evidence. If you can, talk to an adult you
-        trust.
-      </p>
+      <p className="notice">{NO_COPIES}</p>
       <div className="row intake-submit">
         <button type="button" className="btn" onClick={onBack}>
           Back to the questions

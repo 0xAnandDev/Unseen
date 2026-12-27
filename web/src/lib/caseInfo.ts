@@ -1,5 +1,5 @@
 /** Small pure helpers for the case pages: typed codes, countdowns and status wording. */
-import type { CaseStatus } from "./api";
+import type { CaseStatus, RejectionCode } from "./api";
 
 const ALPHABET = /^[0-9A-HJKMNP-TV-Z]+$/;
 
@@ -79,6 +79,25 @@ export function describeStatus(status: string): StatusInfo {
   return Object.hasOwn(STATUS, status)
     ? STATUS[status as CaseStatus]
     : { label: status.replaceAll("_", " "), detail: "", tone: "" };
+}
+
+const REJECTION: Record<Exclude<RejectionCode, "other">, string> = {
+  possible_minor:
+    "The reviewer thinks someone in these images may have been under 18, so this case needs a different service. This isn't your fault. The services below can help.",
+  not_authorized:
+    "The reviewer couldn't confirm that you are the person shown, or that you're authorised to act for them. If you are, you can open a new case and explain more.",
+  not_intimate:
+    "From what you wrote, the reviewer thinks these aren't intimate images, and Unseen can only take cases about those. If that's wrong, you can open a new case and explain more.",
+  unclear:
+    "The reviewer didn't have enough information, or some of it didn't fit together. You can open a new case and add more details.",
+  misuse:
+    "The reviewer thinks this wasn't a good-faith report about an intimate image. If that's wrong, you can open a new case and explain more.",
+};
+
+/** Why the case was rejected, in words for the person who filed it. null = nothing more to say. */
+export function rejectionText(code: string | null | undefined): string | null {
+  if (!code || !Object.hasOwn(REJECTION, code)) return null;
+  return `${REJECTION[code as keyof typeof REJECTION]} Nothing was sent to any platform.`;
 }
 
 export const canSubmit = (status: string) => status === "submitted";
