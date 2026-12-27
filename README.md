@@ -66,7 +66,7 @@ flowchart LR
 
 | Promise | How it is kept |
 |---|---|
-| **Zero upload** | The photo is hashed in the browser. No endpoint accepts an image. |
+| **Zero upload** | Photos, and still frames from videos (experimental), are hashed in the browser. No endpoint accepts an image or a video. |
 | **No identity required** | No account, and the filer is never asked for their name, email or phone number. Real cases are opened with a case number and a PIN, stored only as an Argon2id hash. |
 | **Personal details are optional and encrypted** | A person can choose to write down what happened. That text can contain personal details, so it is encrypted with AES-256-GCM before it reaches the database. |
 | **Reviewers see only what a decision needs** | The fingerprints, the good-faith answers and, if incident details were saved, the category, time, platforms and written account. Location, reason for delay and suspect details are left out, and each time a reviewer opens a case it is logged. |
@@ -80,7 +80,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 | Route | Who it is for | What it does |
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
-| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images on the device; say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
+| [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images or video frames on the device (video is experimental); say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
 | [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details and delete them again at any time, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser, track the deadlines of notices already sent |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue by priority or oldest first, approve or reject with a reason |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
@@ -162,7 +162,7 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ```powershell
 cargo test                       # unit tests + tests that need no database (117 tests)
 cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (216 tests)
-cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker, deleting saved details (131 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker, deleting saved details, video frames (154 tests)
 ```
 
 <details>
@@ -203,6 +203,8 @@ Two pictures count as the same when at most 31 of the 256 fingerprint bits diffe
 | Mirrored | 124 | **No** |
 
 On real test photos, resizing, JPEG re-saving, brightness, black and white and light blur changed 0 to 4 bits. **Crops, mirror images and rotations are not caught.** That is a limit of PDQ-style perceptual hashes, not a bug. Hashing all 8 flipped and rotated versions would cover mirrors and rotations; crops need a different technique.
+
+**Video is experimental.** `/intake` takes still frames from a video in the browser, drops the ones with too little detail (PDQ quality below 50) and hashes the rest. Frames and photos share the limit of 10 per case. A re-encoded or smaller copy can match; a trimmed, cropped or mirrored one may not. Some browsers can't open HEVC video (many iPhone `.mov` files), and the page then suggests screenshots. Measurements: [web/README.md](web/README.md#honest-limits).
 
 ## API and design reference
 
@@ -484,6 +486,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 3, milestone 4: takedown notices written in the browser, and a reporting checklist per platform
 - [x] Phase 3, milestone 5: an encrypted tracker for sent notices, with each law's deadline and next step
 - [x] Phase 3, milestone 6: 30-day deletion with a dry run (off until switched on), and "Delete my details now"
+- [x] Phase 3, milestone 7: experimental video support, with keyframes picked and hashed on the device
 
 </details>
 

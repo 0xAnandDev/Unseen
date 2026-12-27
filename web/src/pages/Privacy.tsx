@@ -51,13 +51,19 @@ export default function Privacy() {
               way to receive it even if we wanted to: there is no upload endpoint.
             </p>
             <p>
+              Video support is experimental and works the same way. Your browser opens the video on your device, takes up
+              to 10 still frames from it and turns those into fingerprints. The video, its sound and the frames are never
+              sent. The frames are kept only in the memory of the open tab until you open your case, remove them, close or
+              reload the tab, or use Quick exit.
+            </p>
+            <p>
               Unseen is a portfolio demo. It is not connected to any real social network, and it should only be used
               with test images.
             </p>
 
             <h2>What we never receive</h2>
             <ul>
-              <li>Images, thumbnails or any pixels of them</li>
+              <li>Images, videos, video frames, thumbnails or any pixels of them</li>
               <li>
                 Your name, email address or phone number, unless you write them into your incident details yourself. We
                 never ask for them, and there are no accounts.

@@ -28,7 +28,7 @@ npm run dev                    # open http://localhost:5173
 Other commands, run inside `web`:
 
 ```powershell
-npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier, Quick exit, safety questions, takedown notices, takedown tracker, deleting saved details (131 tests)
+npm test         # hashing, demo timeline, /docs reader, API client, case and reviewer helpers, printed dossier, Quick exit, safety questions, takedown notices, takedown tracker, deleting saved details, video frames (154 tests)
 npm run build    # makes the production site in web\dist
 ```
 
@@ -57,7 +57,7 @@ Open `/sandbox`.
 |---|---|
 | `/` | Landing page: what Unseen is, how it works, and two cards that lead to `/intake` and `/case` |
 | `/sandbox` | Developer and webhook pipeline demo (24-hour test cases, never reviewed or filed), in four tabs: fingerprint and protect, see it work, withdraw, compare offline |
-| `/intake` | File a case in five steps: (1) the age, country and threat questions and the terms (under 18 or "not sure" ends there, with links to the right help and nothing sent), (2) fingerprint 1 to 10 images on the device, (3) what happened, optional, (4) check everything and confirm the good-faith statement, which opens the case, (5) save the case number and one-time PIN (copy them or download a text file), then one button signs in, saves the details and submits. A failed call can be tried again on its own |
+| `/intake` | File a case in five steps: (1) the age, country and threat questions and the terms (under 18 or "not sure" ends there, with links to the right help and nothing sent), (2) fingerprint 1 to 10 images or video frames on the device (video is experimental), (3) what happened, optional, (4) check everything and confirm the good-faith statement, which opens the case, (5) save the case number and one-time PIN (copy them or download a text file), then one button signs in, saves the details and submits. A failed call can be tried again on its own |
 | `/case` | Check a case: sign in with those two, then submit it for review, withdraw it or change the PIN. **Delete my details now** erases the saved incident details and tracker at once, after a confirmation. Write down the incident details (saved encrypted, read-only once the case ends) and export them as a filing dossier for cybercrime.gov.in: a `.json` file, or **Print / Save as PDF**. **Get it removed** lists where to report on each platform and writes a takedown notice (India, US, UK, EU, copyright; a guide to eSafety for Australia) to copy, print or download. It is for adult cases only, and nothing typed there is sent. The **takedown tracker** on the same tab logs notices the person sent (saved encrypted, also after a rejection) and shows each deadline, estimated from when they sent it, and what to do when it passes. A rejected case says why; if someone shown may have been under 18, it links to Take It Down and to help in the person's country |
 | `/review` | Reviewer portal (linked in the footer only): sign in with a reviewer ID and `REVIEWER_API_KEY`, see the cases waiting for review in priority bands or oldest first, open one, approve it or reject it with a reason and an internal note. A case that may show someone under 18 can only be rejected |
 | `/docs` | API reference, built in the browser from the live `GET /api/openapi.json` |
@@ -91,6 +91,8 @@ its own not-found page. `nginx.conf` does the same for Docker.
 |---|---|
 | `src/lib/pdq.ts` | The hash itself: greyscale, blur, shrink to 64 x 64, DCT, 256 bits. Pure maths, no network. |
 | `src/lib/hashImage.ts` | Reads the picked file into pixels with an invisible canvas, then calls `pdq.ts`. |
+| `src/lib/frames.ts` | Video frames, the rules (experimental): which moments to look at, dropping frames below quality 50 and near-repeats, sharing the 10 places in a case, and the messages. No DOM. |
+| `src/lib/video.ts` | Video frames, the browser side: a `<video>` that is never put on the page, drawn on a canvas and hashed by `pdq.ts`. Read through a `blob:` address, never uploaded, and let go at once when stopped or on Quick exit. |
 | `src/lib/api.ts` | All the API calls. Photos are never sent, only fingerprints, the intake answers, a case's number and PIN (or ID and key), and the incident details a person saves; for reviewers, their ID, the reviewer key and their decisions. |
 | `src/lib/complaint.ts` | The incident details form: checks, character counts, and turning it into the API's `Complaint`. |
 | `src/lib/intake.ts` | The `/intake` wizard without its screens: the steps, the request that opens a case, and which calls are left after the PIN is saved. |
@@ -104,7 +106,7 @@ its own not-found page. `nginx.conf` does the same for Docker.
 | `src/lib/review.ts` | The review queue's bands and reasons in words, reviewer sign-in and rejection checks, and what to say after a decision or a `409`. |
 | `src/App.tsx` | Router shell: nav, footer and the routes. |
 | `src/pages/` | `Home`, `Intake`, `Case`, `Review`, `Sandbox`, `Docs`, `Privacy`, `NotFound`. |
-| `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (the terms in step 1), `ImagesStep.tsx`, `DetailsStep.tsx`, `CheckStep.tsx` and `KeyStep.tsx` (steps 2 to 5), `useIntakeDraft.ts` (what was entered so far), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintFields.tsx` (the incident details form, shared by both pages), `ComplaintSection.tsx` (the same on `/case`), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `TakedownTab.tsx` (adults only), `PlatformChecklist.tsx`, `NoticePanel.tsx` and `NoticePrint.tsx` (reporting links and takedown notices), `TrackerPanel.tsx` and `useReports.ts` (the takedown tracker), `PinCard.tsx`. |
+| `src/case/` | The case pages' parts: `SafetyQuestions.tsx` (age, country, threats, and the under-18 help page), `BeforeYouBegin.tsx` (the terms in step 1), `ImagesStep.tsx` (with `VideoFrames.tsx` and `useFingerprints.ts`), `DetailsStep.tsx`, `CheckStep.tsx` and `KeyStep.tsx` (steps 2 to 5), `useIntakeDraft.ts` (what was entered so far), `CaseSession.tsx` (in-memory session), `SignIn.tsx`, `Dashboard.tsx`, `ComplaintFields.tsx` (the incident details form, shared by both pages), `ComplaintSection.tsx` (the same on `/case`), `DossierPanel.tsx` (filing dossier), `DossierPrint.tsx` (the same on paper, using `@media print` in `app.css`), `TakedownTab.tsx` (adults only), `PlatformChecklist.tsx`, `NoticePanel.tsx` and `NoticePrint.tsx` (reporting links and takedown notices), `TrackerPanel.tsx` and `useReports.ts` (the takedown tracker), `PinCard.tsx`. |
 | `src/review/` | The reviewer console: `ReviewerSession.tsx` (in-memory session), `ReviewerSignIn.tsx`, `Console.tsx` (queue), `CasePanel.tsx` (one case, approve and reject). |
 | `src/sandbox/` | The live demo: `Sandbox.tsx` (tabs, pick, fingerprint, check/protect), `DemoPanel.tsx` (protect, watch the webhook, check edited copies), `Withdraw.tsx`, `Compare.tsx`. |
 | `src/docs/spec.ts` | The small OpenAPI 3.1 reader behind `/docs`: `$ref`s, type labels, example bodies, curl. |
@@ -148,5 +150,12 @@ $env:VITE_API_URL = "https://your-api.example.com"; npm run build
   improvement.
 - Big photos are shrunk to 512 px before hashing for speed, so a browser
   hash can be a few bits away from Meta's reference tool on the same file.
+- Video is **experimental**. Up to 30 moments are looked at, and up to 10 frames kept.
+  With a made-up 24-second clip in Chrome, re-encoding (VP9) and halving the size kept
+  all 10 frames within 31 bits when the copy was sampled at the same moments. Trimming
+  1.7 seconds, cropping 20% or mirroring left none. Matching video properly needs more
+  hashes per case and a different rule on the server, like Meta's vPDQ.
+- Which videos open depends on the browser. HEVC (many iPhone `.mov` files) often
+  doesn't, and the page then suggests screenshots.
 
 Demo only. Use test images. MIT licence.

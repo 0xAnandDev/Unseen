@@ -1,14 +1,17 @@
 import type { FormEvent } from "react";
 import { Choice } from "../components/Choice";
 import { MAX_HASHES_PER_CASE } from "../lib/api";
+import { MIN_FRAME_QUALITY } from "../lib/frames";
 import { ImagePicker } from "../sandbox/ImagePicker";
 import { useCaseSession } from "./CaseSession";
 import { StepHead } from "./StepHead";
+import { VideoFrames } from "./VideoFrames";
 
 /** Fingerprint the images on this device. Only reached after a clear "no" to the under-18 question. */
 export function ImagesStep() {
   const { images, shared, setShared, setStep } = useCaseSession().intake;
-  const { items, hashes, hashing, notice, add, remove } = images;
+  const { items, videos, hashes, hashing, notice, add, remove } = images;
+  const photos = items.filter((i) => !i.frame);
   const failed = items.filter((i) => i.error).length;
 
   function onSubmit(e: FormEvent) {
@@ -21,15 +24,15 @@ export function ImagesStep() {
     <form className="panel" onSubmit={onSubmit}>
       <StepHead step="images">Fingerprint your images on this device</StepHead>
       <p className="panel-intro">
-        Add up to {MAX_HASHES_PER_CASE} images. This site is a demo, so use test images only, never a real intimate
-        image.
+        Add up to {MAX_HASHES_PER_CASE} images, or frames from a video. This site is a demo, so use test images
+        and videos only, never a real intimate one.
       </p>
       <div className="intake-picker">
         <ImagePicker
-          label={items.length > 0 ? "Add more images" : "Choose or drop images"}
+          label={photos.length > 0 ? "Add more images" : "Choose or drop images"}
           hint="JPEG, PNG or WebP. They stay on your device."
           previewUrl={null}
-          busy={hashing}
+          busy={photos.some((i) => !i.hashed && !i.error)}
           multiple
           onPick={add}
         />
@@ -39,9 +42,9 @@ export function ImagesStep() {
           {notice}
         </p>
       )}
-      {items.length > 0 && (
+      {photos.length > 0 && (
         <ul className="fp-list" aria-label="Your images">
-          {items.map((item) => (
+          {photos.map((item) => (
             <li key={item.id}>
               <img src={item.url} alt="" />
               <div className="fp-body">
@@ -53,7 +56,7 @@ export function ImagesStep() {
                 ) : (
                   <span className="muted">Making the fingerprint…</span>
                 )}
-                {item.hashed && item.hashed.quality < 50 && (
+                {item.hashed && item.hashed.quality < MIN_FRAME_QUALITY && (
                   <span className="warn-text">Very little detail in this image, so matches may be less reliable.</span>
                 )}
               </div>
@@ -69,15 +72,16 @@ export function ImagesStep() {
           ))}
         </ul>
       )}
+      <VideoFrames items={items} videos={videos} add={add} remove={remove} removeVideo={images.removeVideo} />
       {items.length > 0 && !hashing && (
         <p className="note" role="status">
-          {hashes.length === 1 ? "1 fingerprint is" : `${hashes.length} fingerprints are`} ready.
-          {items.length - failed > hashes.length && " Images with the same fingerprint count once."} Image bytes
-          uploaded: 0.
+          {hashes.length === 1 ? "1 fingerprint is" : `${hashes.length} fingerprints are`} ready, of {MAX_HASHES_PER_CASE} at most.
+          {items.length - failed > hashes.length && " Images with the same fingerprint count once."} Image and
+          video bytes uploaded: 0.
         </p>
       )}
       <fieldset className="choices">
-        <legend>Have the images been shared without your consent?</legend>
+        <legend>Have the images or video been shared without your consent?</legend>
         <Choice type="radio" name="shared" checked={shared === "yes"} onChange={() => setShared("yes")} required>
           Yes, they have been shared
         </Choice>
@@ -92,7 +96,7 @@ export function ImagesStep() {
         <button type="button" className="btn" onClick={() => setStep("safety")}>
           Back
         </button>
-        {hashes.length === 0 && !hashing && <span className="muted">Add at least one image first.</span>}
+        {hashes.length === 0 && !hashing && <span className="muted">Add at least one image or video first.</span>}
       </div>
     </form>
   );

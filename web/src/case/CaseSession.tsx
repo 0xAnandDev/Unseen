@@ -72,7 +72,7 @@ interface CaseSessionValue {
   setNoticeDraft: (draft: NoticeDraft | null) => void;
   /** What was given on /intake so far. */
   intake: IntakeDraft;
-  /** For Quick exit: drops the session, PIN, drafts and picked images, and lets the tab close without a question. */
+  /** For Quick exit: drops the session, PIN, drafts, picked images and video frames, and lets the tab close without a question. */
   forgetEverything: () => void;
 }
 
