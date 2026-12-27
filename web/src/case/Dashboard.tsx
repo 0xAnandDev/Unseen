@@ -14,16 +14,18 @@ import { errorText, useCaseSession, useSecondsLeft, type Session } from "./CaseS
 import { ComplaintSection } from "./ComplaintSection";
 import { DossierPanel } from "./DossierPanel";
 import { Under18Referral } from "./SafetyQuestions";
+import { TakedownTab } from "./TakedownTab";
 import { useComplaint } from "./useComplaint";
 
 type Busy = null | "refresh" | "submit" | "withdraw" | "rotate";
 type Confirming = null | "withdraw" | "rotate" | "signout";
 
-type CaseTab = "manage" | "incident" | "dossier";
+type CaseTab = "manage" | "incident" | "takedown" | "dossier";
 const TAB_BASE = "case";
 const TABS: TabDef<CaseTab>[] = [
   { id: "manage", label: "Manage case" },
   { id: "incident", label: "Incident details" },
+  { id: "takedown", label: "Get it removed" },
   { id: "dossier", label: "Filing dossier" },
 ];
 
@@ -297,6 +299,8 @@ export function Dashboard({ session }: { session: Session }) {
           onEnded={() => load().catch(() => {})}
         />,
       )}
+
+      {panel("takedown", <TakedownTab key={details.case_id} details={details} complaint={complaint} />)}
 
       {panel(
         "dossier",

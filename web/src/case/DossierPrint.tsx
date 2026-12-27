@@ -19,6 +19,7 @@ export function DossierPrint({ dossier }: { dossier: NcrpDossier }) {
   useEffect(() => {
     let title: string | null = null;
     const before = () => {
+      if (document.querySelector(".print-notice")) return; // a takedown notice is being printed instead
       title ??= document.title;
       document.title = name;
     };
