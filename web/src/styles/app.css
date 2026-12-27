@@ -435,6 +435,7 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .prose p, .prose li { color: var(--grey-1); }
 .prose p + p { margin-top: 14px; }
 .prose ul { padding-left: 20px; margin: 14px 0 0; display: grid; gap: 8px; }
+.prose ul + p { margin-top: 16px; }
 .prose code { font-size: 0.9em; background: var(--stone); padding: 1px 6px; border-radius: 4px; }
 .prose strong { color: var(--ink); font-weight: 600; }
 .summary-card { background: var(--stone); border-radius: 16px; padding: 28px; margin-bottom: 64px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }

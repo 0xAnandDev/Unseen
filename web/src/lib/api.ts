@@ -190,11 +190,14 @@ export type RejectionCode = "possible_minor" | "not_authorized" | "not_intimate"
 export interface CaseDetails extends CaseView {
   /** null = not rejected, or rejected before there were codes. */
   rejection_code: RejectionCode | null;
+  /** 0 = deleted, 30 days after the case was withdrawn or rejected. */
   hash_count: number;
   attestation_version: string | null;
   attested_at: string | null;
   /** null = never changed. */
   pin_rotated_at: string | null;
+  /** When saved incident details or the tracker were last deleted. null = never. */
+  details_deleted_at: string | null;
   session_expires_at: string;
 }
 
@@ -211,7 +214,7 @@ export interface RotatedPin extends CaseSessionToken {
   pin_rotated_at: string;
 }
 
-const bearer = (token: string, method: "GET" | "POST"): RequestInit => ({
+const bearer = (token: string, method: "GET" | "POST" | "DELETE"): RequestInit => ({
   method,
   headers: { authorization: `Bearer ${token}` },
   cache: "no-store",
@@ -376,6 +379,19 @@ export const saveMyReports = (token: string, reports: TakedownReport[]) =>
     cache: "no-store",
     body: JSON.stringify({ reports }),
   });
+
+// ---------- Delete my details now ----------
+
+export interface DeletedDetails {
+  /** false = there was nothing saved. */
+  deleted: boolean;
+  /** null = never. */
+  details_deleted_at: string | null;
+}
+
+/** DELETE /api/cases/me/details: the complaint and the takedown reports, for good. The case stays. */
+export const deleteMyDetails = (token: string) =>
+  call<DeletedDetails>("/api/cases/me/details", bearer(token, "DELETE"));
 
 /** GET /api/cases/me/dossier: the case as one document, with the fields for cybercrime.gov.in. */
 export const getMyDossier = (token: string) =>

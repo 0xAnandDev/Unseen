@@ -42,7 +42,8 @@ export function ComplaintSection({
       </p>
       <p className="notice">
         Encrypted with AES-256-GCM before storage. Never logged in plaintext.
-        {!final && " Saved details stay stored in this encrypted form, even if you withdraw the case."}
+        {" "}
+        You can delete saved details at any time under Manage case.
       </p>
       {loading && !saved ? (
         <p className="muted complaint-state" role="status">

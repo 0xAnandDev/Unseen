@@ -8,7 +8,8 @@ export interface ComplaintState {
   loading: boolean;
   error: string | null;
   reload: () => void;
-  setSaved: (saved: SavedComplaint) => void;
+  /** null after it was deleted. */
+  setSaved: (saved: SavedComplaint | null) => void;
 }
 
 /** The signed-in case's saved complaint. Read once per case, and again whenever `version` changes. */
@@ -42,7 +43,7 @@ export function useComplaint(caseId: string | null, version: number): ComplaintS
     void reload();
   }, [caseId, version, reload]);
 
-  const store = useCallback((next: SavedComplaint) => {
+  const store = useCallback((next: SavedComplaint | null) => {
     newest.current++;
     setSaved(next);
     setLoading(false);

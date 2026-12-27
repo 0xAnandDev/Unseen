@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ApiError,
+  deleteMyDetails,
   getMyCase,
   rotateMyPin,
   submitMyCase,
@@ -17,8 +18,8 @@ import { Under18Referral } from "./SafetyQuestions";
 import { TakedownTab } from "./TakedownTab";
 import { useComplaint } from "./useComplaint";
 
-type Busy = null | "refresh" | "submit" | "withdraw" | "rotate";
-type Confirming = null | "withdraw" | "rotate" | "signout";
+type Busy = null | "refresh" | "submit" | "withdraw" | "rotate" | "delete";
+type Confirming = null | "withdraw" | "rotate" | "delete" | "signout";
 
 type CaseTab = "manage" | "incident" | "takedown" | "dossier";
 const TAB_BASE = "case";
@@ -36,7 +37,7 @@ function Time({ at }: { at: string }) {
 }
 
 export function Dashboard({ session }: { session: Session }) {
-  const { withToken, start, signOut, oneTimePin, setOneTimePin, complaintDraft } = useCaseSession();
+  const { withToken, start, signOut, oneTimePin, setOneTimePin, complaintDraft, setComplaintDraft, setNoticeDraft } = useCaseSession();
   const [details, setDetails] = useState<CaseDetails | null>(null);
   const [busy, setBusy] = useState<Busy>("refresh");
   const [confirming, setConfirming] = useState<Confirming>(null);
@@ -44,6 +45,8 @@ export function Dashboard({ session }: { session: Session }) {
   const [tab, setTab] = useState<CaseTab>(complaintDraft?.dirty ? "incident" : "manage"); // unsaved typing first
   // Goes up with every refresh, so the complaint is read again too.
   const [version, setVersion] = useState(0);
+  // Goes up when the saved details are deleted, so nothing of them stays on screen.
+  const [wiped, setWiped] = useState(0);
   const complaint = useComplaint(details?.case_id ?? null, version);
   const unsaved = complaintDraft?.dirty === true;
   const secondsLeft = useSecondsLeft(session.expiresAt);
@@ -95,6 +98,19 @@ export function Dashboard({ session }: { session: Session }) {
     run("withdraw", async () => {
       merge(await withToken(withdrawMyCase));
       return "Case withdrawn.";
+    });
+
+  const deleteDetails = () =>
+    run("delete", async () => {
+      const { deleted, details_deleted_at } = await withToken(deleteMyDetails);
+      complaint.setSaved(null);
+      setComplaintDraft(null);
+      setNoticeDraft(null);
+      setWiped((n) => n + 1);
+      setDetails((d) => (d ? { ...d, details_deleted_at } : d));
+      return deleted
+        ? "Your incident details and takedown tracker are deleted."
+        : "Nothing was saved, so there was nothing to delete.";
     });
 
   const rotate = (caseNumber: string) =>
@@ -190,7 +206,7 @@ export function Dashboard({ session }: { session: Session }) {
         </h2>
         <p className="panel-intro">{rejectionText(details.rejection_code) ?? status.detail}</p>
         <dl className="facts case-facts">
-          <Fact term="Fingerprints">{details.hash_count}</Fact>
+          <Fact term="Fingerprints">{details.hash_count === 0 ? "Deleted" : details.hash_count}</Fact>
           <Fact term="Opened">
             <Time at={details.created_at} />
           </Fact>
@@ -201,6 +217,11 @@ export function Dashboard({ session }: { session: Session }) {
             {details.pin_rotated_at ? <Time at={details.pin_rotated_at} /> : "Never"}
           </Fact>
         </dl>
+        {details.details_deleted_at && (
+          <p className="note">
+            Saved details were last deleted on <Time at={details.details_deleted_at} />.
+          </p>
+        )}
         {message}
       </div>
 
@@ -219,7 +240,7 @@ export function Dashboard({ session }: { session: Session }) {
             {canSubmit(details.status) && (
               <Action
                 title="Submit for review"
-                text="Send your case to a reviewer. Platforms only hear about it once it's approved."
+                text="Send your case to a reviewer. Platforms only hear about it once it's approved. A case that isn't submitted within 30 days of being opened may be deleted."
               >
                 <button type="button" className="btn primary" onClick={submit} disabled={busy !== null}>
                   {busy === "submit" ? "Submitting…" : "Submit for review"}
@@ -250,6 +271,33 @@ export function Dashboard({ session }: { session: Session }) {
                 </button>
               )}
               {oneTimePin && <p className="note">Save the PIN at the top of this page and hide it first.</p>}
+            </Action>
+
+            <Action
+              title="Delete your details"
+              text={`Removes your saved incident details and your takedown tracker from our database. Your case and its fingerprints stay.${
+                details.status === "pending_review" ? " The reviewer will decide without your details." : ""
+              }`}
+            >
+              {confirming === "delete" ? (
+                <Confirm
+                  danger
+                  question="Delete your incident details and takedown tracker for good? Anything you're still typing on this page goes too. We can't bring it back, so save your filing dossier first if you need it."
+                  yes={busy === "delete" ? "Deleting…" : "Yes, delete them"}
+                  busy={busy !== null}
+                  onYes={deleteDetails}
+                  onNo={() => setConfirming(null)}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="btn danger"
+                  onClick={() => setConfirming("delete")}
+                  disabled={busy !== null}
+                >
+                  Delete my details now
+                </button>
+              )}
             </Action>
 
             {canWithdraw(details.status) && (
@@ -293,6 +341,7 @@ export function Dashboard({ session }: { session: Session }) {
       {panel(
         "incident",
         <ComplaintSection
+          key={wiped}
           caseId={details.case_id}
           status={details.status}
           complaint={complaint}
@@ -300,13 +349,13 @@ export function Dashboard({ session }: { session: Session }) {
         />,
       )}
 
-      {panel("takedown", <TakedownTab key={details.case_id} details={details} complaint={complaint} version={version} />)}
+      {panel("takedown", <TakedownTab key={`${details.case_id} ${wiped}`} details={details} complaint={complaint} version={version} />)}
 
       {panel(
         "dossier",
         <DossierPanel
           // Anything that changes the dossier clears the copy on screen.
-          key={`${details.status} ${complaint.saved?.updated_at} ${version}`}
+          key={`${details.status} ${complaint.saved?.updated_at} ${version} ${wiped}`}
           complaint={complaint}
           unsaved={unsaved}
           onEdit={() => setTab("incident")}
