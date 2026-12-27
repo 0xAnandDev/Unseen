@@ -486,6 +486,11 @@ async fn bad_queue_queries_are_refused() {
         "limit=101",
         "limit=x",
         "cursor=nope",
+        "sort=nope",
+        "status=rejected&sort=triage",
+        // A cursor of the other sort.
+        "sort=triage&cursor=1766170000123456.UNS-7K4Q-9M2X-ZP3D",
+        "sort=oldest&cursor=1766170000123456.1.1766170000123456.UNS-7K4Q-9M2X-ZP3D",
     ] {
         let (status, _, body) = get(&router, &token, &format!("{QUEUE}?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
@@ -494,6 +499,213 @@ async fn bad_queue_queries_are_refused() {
     let (status, _, body) = get(&router, &token, QUEUE).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["cases"].as_array().unwrap().len() <= 25);
+}
+
+/// Change a waiting case's answers and waiting time. An age other than "yes" is only
+/// possible with the old wording.
+async fn set_case(
+    pool: &PgPool,
+    case: &Case,
+    (over_18, threat, shared): (Option<bool>, bool, bool),
+    hours: f64,
+) {
+    let old = over_18 != Some(true);
+    sqlx::query(
+        r#"UPDATE case_attestations
+           SET attestation_version = $2, is_over_18_when_taken = $3, active_threat = $4,
+               shared_without_consent = $5
+           WHERE case_id = $1"#,
+    )
+    .bind(case.id)
+    .bind(if old { "2026-12-v1" } else { "2027-01-v1" })
+    .bind(over_18)
+    .bind((!old).then_some(threat))
+    .bind(shared)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE cases SET status_changed_at = now() - make_interval(secs => $2 * 3600) WHERE id = $1")
+        .bind(case.id)
+        .bind(hours)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Only these cases, in the order the queue has them, each exactly once.
+fn order_of(all: &[Value], cases: &[&Case]) -> Vec<usize> {
+    let order: Vec<usize> = all
+        .iter()
+        .filter_map(|c| cases.iter().position(|x| c["case_number"] == x.number))
+        .collect();
+    assert_eq!(order.len(), cases.len(), "each exactly once: {order:?}");
+    order
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_queue_puts_urgent_cases_first_and_says_why() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let yes = Some(true);
+    // In the order expected back: (answers, hours waited, band, reasons).
+    let expected = [
+        (
+            (Some(false), false, true),
+            5.0,
+            "possible_minor",
+            json!(["under_18"]),
+        ),
+        (
+            (None, false, false),
+            1.0,
+            "possible_minor",
+            json!(["age_not_sure"]),
+        ),
+        (
+            (yes, true, true),
+            50.0,
+            "active_threat",
+            json!(["active_threat", "waiting_over_48_hours"]),
+        ),
+        (
+            (yes, false, false),
+            48.1,
+            "active_threat",
+            json!(["waiting_over_48_hours"]),
+        ),
+        (
+            (yes, true, false),
+            2.0,
+            "active_threat",
+            json!(["active_threat"]),
+        ),
+        (
+            (yes, false, true),
+            47.9,
+            "already_shared",
+            json!(["already_shared"]),
+        ),
+        (
+            (yes, false, true),
+            3.0,
+            "already_shared",
+            json!(["already_shared"]),
+        ),
+        ((yes, false, false), 47.0, "other", json!([])),
+        ((yes, false, false), 0.5, "other", json!([])),
+    ];
+    let mut cases = Vec::new();
+    for (answers, hours, _, _) in &expected {
+        let case = pending_case(&router, 1).await;
+        set_case(&state.pool, &case, *answers, *hours).await;
+        cases.push(case);
+    }
+    let cases: Vec<&Case> = cases.iter().collect();
+
+    for query in ["pending_review", "pending_review&sort=triage"] {
+        let all = walk(&router, &token, query, 2).await;
+        assert_eq!(order_of(&all, &cases), (0..9).collect::<Vec<_>>());
+        for (case, (_, _, band, reasons)) in cases.iter().zip(&expected) {
+            let row = all
+                .iter()
+                .find(|c| c["case_number"] == case.number)
+                .unwrap();
+            assert_eq!(row["triage"], json!({ "band": band, "reasons": reasons }));
+        }
+    }
+
+    // Longest waiting first, whatever the band. The band is still shown.
+    let all = walk(&router, &token, "pending_review&sort=oldest", 2).await;
+    assert_eq!(order_of(&all, &cases), [2, 3, 5, 7, 0, 6, 4, 1, 8]);
+    assert!(all.iter().all(|c| c["triage"]["band"].is_string()));
+
+    // Decided cases have no band.
+    decide(&router, &token, &cases[8].number, reject()).await;
+    let all = walk(&router, &token, "rejected", 100).await;
+    let row = all.iter().find(|c| c["case_number"] == cases[8].number);
+    assert_eq!(row.unwrap()["triage"], Value::Null);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn paging_by_band_holds_still_while_cases_arrive_age_and_leave() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    let answers = |threat, shared| (Some(true), threat, shared);
+    let mut mine = Vec::new();
+    for (a, hours) in [
+        (answers(true, true), 3.0),
+        (answers(false, true), 2.0),
+        // Becomes a 48-hour case between two pages.
+        (answers(false, true), 47.0),
+        (answers(false, false), 1.0),
+        (answers(false, false), 0.5),
+    ] {
+        let case = pending_case(&router, 1).await;
+        set_case(&state.pool, &case, a, hours).await;
+        mine.push(case);
+    }
+
+    let page = |cursor: Option<String>| {
+        let mut path = format!("{QUEUE}?limit=1");
+        if let Some(c) = cursor {
+            path += &format!("&cursor={c}");
+        }
+        let (router, token) = (&router, &token);
+        async move {
+            let (status, _, body) = get(router, token, &path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    set_case(
+        &state.pool,
+        &mine[2],
+        answers(false, true),
+        48.0 - 3.0 / 3600.0,
+    )
+    .await;
+    let mut body = page(None).await;
+    // Sent for review after the first page: one for every band.
+    let mut late = Vec::new();
+    for a in [
+        answers(true, true),
+        answers(false, true),
+        answers(false, false),
+    ] {
+        let case = pending_case(&router, 1).await;
+        set_case(&state.pool, &case, a, 0.0).await;
+        late.push(case);
+    }
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    // Decided after the first page: it leaves, and nothing else moves.
+    let gone = &mine[4];
+    decide(&router, &token, &gone.number, reject()).await;
+
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(body["cases"].as_array().unwrap().iter().cloned());
+        let Some(cursor) = body["next_cursor"].as_str().map(String::from) else {
+            break;
+        };
+        body = page(Some(cursor)).await;
+    }
+    assert_eq!(
+        order_of(&seen, &[&mine[0], &mine[2], &mine[1], &mine[3]]),
+        [0, 1, 2, 3]
+    );
+    let has = |all: &[Value], c: &Case| all.iter().any(|x| x["case_number"] == c.number);
+    assert!(late.iter().all(|c| !has(&seen, c)), "not in this walk");
+    assert!(!has(&seen, gone));
+
+    // A fresh load has the new ones, and the one that has now waited 48 hours moved up.
+    let all = walk(&router, &token, "pending_review", 100).await;
+    assert!(late.iter().all(|c| has(&all, c)));
+    assert_eq!(
+        order_of(&all, &[&mine[2], &mine[0], &late[0], &mine[1]]),
+        [0, 1, 2, 3]
+    );
 }
 
 // ---------- one case ----------
@@ -651,6 +863,10 @@ async fn rejecting_needs_a_reason_and_queues_nothing() {
 
     let (_, _, shown) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
     assert_eq!(shown["review"]["reason"], reject()["reason"]);
+    assert_eq!(
+        shown["review"]["rejection_code"], "other",
+        "no code was sent"
+    );
     let rows = audit_rows(&state.pool, case.id).await;
     let last = rows.iter().rfind(|r| r.2 == "case.status_changed").unwrap();
     assert_eq!(last.1.as_deref(), Some("asha"));
@@ -660,6 +876,101 @@ async fn rejecting_needs_a_reason_and_queues_nothing() {
     let (status, _) = decide(&router, &token, &case.number, approve()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(drain(&state.queue).await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn a_possible_minor_can_only_be_rejected() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    for age in [Some(false), None] {
+        let case = pending_case(&router, 2).await;
+        set_case(&state.pool, &case, (age, false, true), 1.0).await;
+        let (status, body) = decide(&router, &token, &case.number, approve()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("possible_minor"));
+        assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+        assert!(drain(&state.queue).await.is_empty());
+        let logged = audit_rows(&state.pool, case.id).await;
+        assert!(logged.iter().all(|r| r.0 != "reviewer"), "{logged:?}");
+
+        let body = json!({ "decision": "reject", "rejection_code": "possible_minor" });
+        let (status, body) = decide(&router, &token, &case.number, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["webhooks_queued"], 0);
+        assert!(drain(&state.queue).await.is_empty());
+        // Decided: the usual 409, not the refusal above.
+        let (status, _) = decide(&router, &token, &case.number, approve()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_person_sees_the_rejection_code_and_never_the_note() {
+    let (state, router) = setup().await;
+    let token = reviewer(&router, "asha").await;
+    // A reviewer may find it in the written account, whatever the age answer was.
+    for code in [
+        "possible_minor",
+        "not_authorized",
+        "not_intimate",
+        "unclear",
+        "misuse",
+        "other",
+    ] {
+        let case = pending_case(&router, 1).await;
+        as_victim(
+            &router,
+            &case,
+            "PUT",
+            "/api/cases/me/complaint",
+            Some(complaint()),
+        )
+        .await;
+        let (_, _, me) = get(&router, &case.token, "/api/cases/me").await;
+        assert_eq!(me["rejection_code"], Value::Null);
+        let body = json!({ "decision": "reject", "rejection_code": code, "reason": "NOTEWORDS" });
+        let (status, body) = decide(&router, &token, &case.number, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for path in [
+            "/api/cases/me",
+            "/api/cases/me/status",
+            "/api/cases/me/dossier",
+            "/api/cases/me/dossier?format=ncrp-in",
+        ] {
+            let (status, _, mine) = get(&router, &case.token, path).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {mine}");
+            let text = mine.to_string();
+            assert!(
+                !text.contains("NOTEWORDS") && !text.contains("asha"),
+                "{path}: {text}"
+            );
+        }
+        let (_, _, me) = get(&router, &case.token, "/api/cases/me").await;
+        assert_eq!(me["status"], "rejected");
+        assert_eq!(me["rejection_code"], code);
+        let (_, _, shown) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
+        assert_eq!(shown["review"]["rejection_code"], code);
+        assert_eq!(shown["review"]["reason"], "NOTEWORDS");
+    }
+
+    // An approval has none, in the API and in the database.
+    let case = pending_case(&router, 1).await;
+    let body = json!({ "decision": "approve", "rejection_code": "misuse" });
+    let (status, _) = decide(&router, &token, &case.number, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let err = sqlx::query("UPDATE cases SET rejection_code = 'misuse' WHERE id = $1")
+        .bind(case.id)
+        .execute(&state.pool)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cases_rejection_code_only_when_rejected"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

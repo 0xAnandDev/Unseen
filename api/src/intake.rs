@@ -22,6 +22,7 @@ use crate::cases::{self, CaseStatus, credentials};
 use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ErrorBody};
 use crate::extract::Json as Body;
+use crate::review::RejectionCode;
 use crate::session::{self, CaseSession, SCOPE_READ, SCOPE_WRITE};
 use crate::{AppState, audit, queue_platform_event};
 
@@ -104,6 +105,9 @@ pub struct CaseDetails {
     pub attested_at: Option<DateTime<Utc>>,
     /// When the recovery PIN was last changed; `null` if never.
     pub pin_rotated_at: Option<DateTime<Utc>>,
+    /// Why a reviewer rejected the case: `null` if it isn't rejected, or was before these
+    /// codes. The reviewer's own words are never sent here.
+    pub rejection_code: Option<RejectionCode>,
     /// When the current session ends.
     #[sqlx(skip)]
     pub session_expires_at: DateTime<Utc>,
@@ -292,7 +296,7 @@ pub async fn my_case(
         r#"
         SELECT c.id AS case_id, c.case_number, c.status, c.status_changed_at, c.created_at,
                (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
-               a.attestation_version, a.attested_at, c.pin_rotated_at
+               a.attestation_version, a.attested_at, c.pin_rotated_at, c.rejection_code
         FROM cases c
         LEFT JOIN case_attestations a ON a.case_id = c.id
         WHERE c.id = $1
