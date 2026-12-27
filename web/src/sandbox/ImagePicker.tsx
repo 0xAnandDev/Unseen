@@ -3,6 +3,10 @@ import { useId, useState, type DragEvent } from "react";
 type Props = {
   label: string;
   hint?: string;
+  /** What the file dialog offers. */
+  accept?: string;
+  /** Shown while `busy`. */
+  busyLabel?: string;
   previewUrl: string | null;
   busy?: boolean;
   compact?: boolean;
@@ -13,7 +17,7 @@ type Props = {
 
 /** A drop zone that also works as a normal "choose file" button. The file is only read locally. */
 export function ImagePicker(props: Props) {
-  const { label, hint, previewUrl, busy, compact } = props;
+  const { label, hint, accept = "image/*", busyLabel = "Hashing…", previewUrl, busy, compact } = props;
   const id = useId();
   const [dragging, setDragging] = useState(false);
 
@@ -44,7 +48,7 @@ export function ImagePicker(props: Props) {
       <input
         id={id}
         type="file"
-        accept="image/*"
+        accept={accept}
         multiple={props.multiple}
         onChange={(e) => {
           picked(e.target.files);
@@ -59,7 +63,7 @@ export function ImagePicker(props: Props) {
         </span>
       )}
       <span className="picker-text">
-        <strong>{busy ? "Hashing…" : label}</strong>
+        <strong>{busy ? busyLabel : label}</strong>
         {hint && <small>{hint}</small>}
       </span>
     </label>

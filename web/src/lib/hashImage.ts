@@ -50,7 +50,8 @@ export function hashCanvas(source: HTMLCanvasElement): HashedImage {
   return { ...result, ms: performance.now() - started, width, height };
 }
 
-function drawScaled(source: CanvasImageSource, srcWidth: number, srcHeight: number): HTMLCanvasElement {
+/** A copy at most MAX_SIDE pixels per side, on white. */
+export function drawScaled(source: CanvasImageSource, srcWidth: number, srcHeight: number): HTMLCanvasElement {
   const scale = Math.min(1, MAX_SIDE / Math.max(srcWidth, srcHeight));
   const width = Math.max(1, Math.round(srcWidth * scale));
   const height = Math.max(1, Math.round(srcHeight * scale));

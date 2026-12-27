@@ -19,6 +19,7 @@ export function CheckStep() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const frames = images.items.filter((i) => i.frame).length;
   const complaint = withDetails ? check(form).complaint : null;
   const request = newCase({
     ...statement,
@@ -85,7 +86,10 @@ export function CheckStep() {
           "Your images",
           "images",
           <dl className="complaint-read">
-            <Answer term="Fingerprints">{images.hashes.length}</Answer>
+            <Answer term="Fingerprints">
+              {images.hashes.length}
+              {frames > 0 && `, including ${frames === 1 ? "1 video frame" : `${frames} video frames`}`}
+            </Answer>
             <Answer term="Shared without your consent">
               {shared === "yes" ? "Yes, they have been shared" : "Not yet, but threatened or feared"}
             </Answer>

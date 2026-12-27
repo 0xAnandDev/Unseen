@@ -555,6 +555,20 @@ html:has(.nav.is-clear)::-webkit-scrollbar-track, html:has(.nav.is-open)::-webki
 .fp-body code { font-size: 12px; color: var(--grey-2); }
 .fp-body .error { margin: 0; font-size: 13px; }
 
+.video-part { margin-top: 32px; padding-top: 28px; border-top: 1px solid var(--line); }
+.panel .video-part h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 18px; }
+.video-part h3 .pill { height: 26px; padding: 0 10px; font-size: 12px; font-weight: 500; letter-spacing: 0; }
+.video-part .intake-picker { margin-top: 16px; }
+.video-item { padding: 16px 0; border-bottom: 1px solid var(--line); }
+.video-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.video-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 500; }
+.video-head .btn { flex: none; }
+.video-item progress { width: 120px; margin-right: 8px; accent-color: var(--ink); vertical-align: middle; }
+.video-item .notice p + p { margin-top: 8px; }
+.frame-list { list-style: none; margin: 16px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 16px 12px; }
+.frame-list li { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.frame-list img { grid-column: 1 / -1; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; border-radius: 8px; background: var(--stone); }
+
 .choices { border: 0; margin: 24px 0 0; padding: 0; display: grid; gap: 8px; min-width: 0; }
 .choices legend { padding: 0; margin-bottom: 10px; font-size: 15px; font-weight: 500; }
 .choice { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-input); font-size: 15px; color: var(--grey-1); cursor: pointer; transition: border-color 0.15s, background-color 0.15s; }

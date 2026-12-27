@@ -2,8 +2,8 @@ import { CheckIcon } from "../components/Icons";
 
 const TERMS = [
   {
-    title: "Your photo never leaves this device",
-    body: "Your browser reduces each image to a 256-bit PDQ fingerprint. We have no way to receive the image itself.",
+    title: "Your photos and videos never leave this device",
+    body: "Your browser reduces each image to a 256-bit PDQ fingerprint, and does the same with a few frames of a video. We have no way to receive the image or video itself.",
   },
   {
     title: "Only fingerprints and your answers are sent",
