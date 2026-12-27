@@ -17,6 +17,7 @@ pub mod intake;
 pub mod limits;
 pub mod ncrp;
 pub mod openapi;
+pub mod reports;
 pub mod review;
 pub mod reviewer;
 pub mod routes;
@@ -64,7 +65,7 @@ pub struct AppState {
     pub web: WebSettings,
     pub cases: CaseSettings,
     pub auth: AuthSettings,
-    /// Encrypts complaints (`COMPLAINT_ENC_KEY`).
+    /// Encrypts complaints and takedown reports (`COMPLAINT_ENC_KEY`).
     pub complaint_key: ComplaintKey,
 }
 
@@ -237,6 +238,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/cases/me/complaint",
             get(complaint::my_complaint).put(complaint::save_complaint),
+        )
+        .route(
+            "/cases/me/reports",
+            get(reports::my_reports).put(reports::save_reports),
         )
         .route("/cases/me/dossier", get(dossier::my_dossier))
         .route("/auth/reviewer-session", post(reviewer::reviewer_session))

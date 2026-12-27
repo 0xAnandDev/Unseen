@@ -343,6 +343,40 @@ export const getMyComplaint = (token: string): Promise<SavedComplaint | null> =>
     throw e;
   });
 
+// ---------- Takedown tracker ----------
+
+export type ReportLaw = "in" | "us" | "gb" | "eu" | "au" | "dmca" | "other";
+export type ReportOutcome = "waiting" | "removed" | "refused" | "no_reply";
+
+/** A notice the person sent to a platform themselves. */
+export interface TakedownReport {
+  platform: string;
+  law: ReportLaw;
+  sent_at: string;
+  reference_number: string | null;
+  outcome: ReportOutcome;
+  /** Only for `au`: when eSafety sent its removal notice. */
+  esafety_notice_at: string | null;
+}
+
+export interface SavedReports {
+  reports: TakedownReport[];
+  /** null = never saved. */
+  updated_at: string | null;
+}
+
+/** GET /api/cases/me/reports: an empty list if nothing was saved. */
+export const getMyReports = (token: string) => call<SavedReports>("/api/cases/me/reports", bearer(token, "GET"));
+
+/** PUT /api/cases/me/reports: replaces the whole list. Works whatever the case's status is. */
+export const saveMyReports = (token: string, reports: TakedownReport[]) =>
+  call<SavedReports>("/api/cases/me/reports", {
+    method: "PUT",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify({ reports }),
+  });
+
 /** GET /api/cases/me/dossier: the case as one document, with the fields for cybercrime.gov.in. */
 export const getMyDossier = (token: string) =>
   call<NcrpDossier>("/api/cases/me/dossier?format=ncrp-in", bearer(token, "GET"));

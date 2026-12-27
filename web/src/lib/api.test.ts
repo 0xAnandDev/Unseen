@@ -5,11 +5,13 @@ import {
   getMyCase,
   getMyComplaint,
   getMyDossier,
+  getMyReports,
   getReviewCase,
   getReviewQueue,
   openCase,
   rotateMyPin,
   saveMyComplaint,
+  saveMyReports,
   startCaseSession,
   startReviewerSession,
   submitMyCase,
@@ -95,6 +97,21 @@ describe("complaint endpoints", () => {
     expect(`${init.method} ${url}`).toBe("PUT /api/cases/me/complaint");
     expect(init.headers).toMatchObject({ authorization: "Bearer tok" });
     expect(JSON.parse(init.body as string)).toEqual(complaint);
+  });
+
+  it("saves the takedown reports as one list, and reads them", async () => {
+    const reports = [
+      { platform: "X", law: "us", sent_at: "2026-12-27T10:00:00Z", reference_number: null, outcome: "waiting", esafety_notice_at: null },
+    ] as const;
+    const mock = answer(200, { reports, updated_at: null });
+    await saveMyReports("tok", [...reports]);
+    await getMyReports("tok");
+    const [put, get] = mock.mock.calls;
+    expect(`${put[1].method} ${put[0]}`).toBe("PUT /api/cases/me/reports");
+    expect(put[1]).toMatchObject({ cache: "no-store", headers: { authorization: "Bearer tok" } });
+    expect(JSON.parse(put[1].body as string)).toEqual({ reports });
+    expect(get[0]).toBe("/api/cases/me/reports");
+    expect(get[1]).toMatchObject({ method: "GET", cache: "no-store", headers: { authorization: "Bearer tok" } });
   });
 
   it("asks for the NCRP dossier, uncached", async () => {

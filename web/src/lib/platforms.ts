@@ -207,7 +207,7 @@ export const GENERIC_STEPS = [
   "Use Report on the post, message or profile, and pick the option for intimate images, nudity or privacy.",
   "Look in the site's help pages, or at the bottom of its home page, for “report”, “legal”, “abuse” or “grievance officer”.",
   "If there's a contact but no form, send the notice you can write below.",
-  "Note when you sent it and any reference number.",
+  "Log when you sent it and any reference number in the tracker above.",
 ];
 
 const simple = (s: string) =>

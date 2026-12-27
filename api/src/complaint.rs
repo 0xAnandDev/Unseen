@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::auth::NO_STORE;
 use crate::cases::CaseStatus;
 use crate::client_ip::ClientIp;
-use crate::crypto::{ComplaintKey, Sealed};
+use crate::crypto::{ComplaintKey, Purpose, Sealed};
 use crate::error::{ApiError, ErrorBody};
 use crate::extract::Json as Body;
 use crate::session::{CaseSession, SCOPE_READ, SCOPE_WRITE};
@@ -148,17 +148,7 @@ impl Complaint {
     /// The error names the field, never its content.
     pub fn checked(mut self, now: DateTime<Utc>) -> Result<Self, String> {
         optional_line("sub_category", &mut self.sub_category)?;
-        let earliest = Utc
-            .with_ymd_and_hms(1990, 1, 1, 0, 0, 0)
-            .single()
-            .expect("a valid date");
-        // A day of slack: the time is approximate, and may be a whole day picked in a form.
-        if self.incident_at > now + Duration::days(1) {
-            return Err("incident_at is in the future".into());
-        }
-        if self.incident_at < earliest {
-            return Err("incident_at is too long ago, check the year".into());
-        }
+        check_past("incident_at", self.incident_at, now)?;
         optional_text("delay_reason", &mut self.delay_reason, MAX_NOTE)?;
         match &mut self.location {
             Some(l) => {
@@ -204,6 +194,22 @@ impl Complaint {
     }
 }
 
+/// Not in the future, and not before 1990.
+pub(crate) fn check_past(field: &str, at: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
+    let earliest = Utc
+        .with_ymd_and_hms(1990, 1, 1, 0, 0, 0)
+        .single()
+        .expect("a valid date");
+    // A day of slack: the time is approximate, and may be a whole day picked in a form.
+    if at > now + Duration::days(1) {
+        return Err(format!("{field} is in the future"));
+    }
+    if at < earliest {
+        return Err(format!("{field} is too long ago, check the year"));
+    }
+    Ok(())
+}
+
 fn trim(s: &mut String) {
     let t = s.trim();
     if t.len() != s.len() {
@@ -226,7 +232,7 @@ fn at_most(field: &str, n: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn required_line(field: &str, s: &mut String) -> Result<(), String> {
+pub(crate) fn required_line(field: &str, s: &mut String) -> Result<(), String> {
     trim(s);
     if s.is_empty() {
         return Err(format!("{field} can't be empty"));
@@ -237,7 +243,7 @@ fn required_line(field: &str, s: &mut String) -> Result<(), String> {
     no_longer_than(field, s, MAX_LINE)
 }
 
-fn optional_line(field: &str, value: &mut Option<String>) -> Result<(), String> {
+pub(crate) fn optional_line(field: &str, value: &mut Option<String>) -> Result<(), String> {
     match value {
         Some(s) if s.trim().is_empty() => *value = None,
         Some(s) => required_line(field, s)?,
@@ -326,7 +332,7 @@ pub async fn save_complaint(
         serde_json::to_vec(&complaint).map_err(|e| ApiError::Internal(e.to_string()))?;
     let sealed = state
         .complaint_key
-        .seal(case_id, &plaintext)
+        .seal(Purpose::Complaint, case_id, &plaintext)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     let mut tx = state.pool.begin().await?;
@@ -428,7 +434,7 @@ pub async fn load(
         ));
     };
     let plaintext = key
-        .open(case_id, &row.sealed)
+        .open(Purpose::Complaint, case_id, &row.sealed)
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     // serde's message can quote the content, so only its position goes to the log.
     let complaint = serde_json::from_slice(&plaintext).map_err(|e| {

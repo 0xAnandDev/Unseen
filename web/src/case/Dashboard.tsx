@@ -300,7 +300,7 @@ export function Dashboard({ session }: { session: Session }) {
         />,
       )}
 
-      {panel("takedown", <TakedownTab key={details.case_id} details={details} complaint={complaint} />)}
+      {panel("takedown", <TakedownTab key={details.case_id} details={details} complaint={complaint} version={version} />)}
 
       {panel(
         "dossier",

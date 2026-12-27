@@ -81,7 +81,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
 | [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images on the device; say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
-| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser |
+| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser, track the deadlines of notices already sent |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue by priority or oldest first, approve or reject with a reason |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
 | [`/docs`](https://unseen-1bm.pages.dev/docs) | Developers | Interactive API reference built from the live OpenAPI document |
@@ -162,7 +162,7 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ```powershell
 cargo test                       # unit tests + tests that need no database (109 tests)
 cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (187 tests)
-cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices (103 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker (127 tests)
 ```
 
 <details>
@@ -173,8 +173,8 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, every fingerprint of a case is blocked, simulated 500 changes nothing, upload checks by distance |
-| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes. Complaints: AES-256-GCM round trip, fresh nonces, another case / key / version or any changed byte refused, field checks name the field but never quote it. NCRP narrative: only allowed characters come out, Indian scripts stay intact, filled up with case facts or cut to fit 200 to 1500 characters |
-| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; under 18 or "not sure" is refused and its hash not kept, by the API and by the database; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT` |
+| `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes. Complaints: AES-256-GCM round trip, fresh nonces, another case / key / version or any changed byte refused, field checks name the field but never quote it. Takedown reports: a context of their own, so neither opens as the other, at most 20, field checks. NCRP narrative: only allowed characters come out, Indian scripts stay intact, filled up with case facts or cut to fit 200 to 1500 characters |
+| `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; under 18 or "not sure" is refused and its hash not kept, by the API and by the database; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT`. Takedown reports round-trip and are replaced as a whole, no table holds any of them in readable form, one case never sees another's and a complaint can't be swapped with a report list (even in the database), they can still change after the case is rejected, withdrawn or expired, scopes |
 | `api` `tests/review.rs` (needs Postgres + Redis) | Milestone 5: reviewer sign-in, its rate limit and its audit row; `/api/review/…` refuses victim sessions, other keys, audiences and expired tokens (`401`) and a read-only token on decisions (`403`), `/api/cases/me/…` refuses reviewer sessions; paging neither skips nor repeats a case and shows no hash, PIN or complaint text; the case view leaves out suspect, place and delay reason and is logged; approving queues `hash.added` for every hash and withdrawing afterwards `hash.removed`; rejecting needs a code or a reason and queues nothing; the queue is in band order with the reasons, the 48-hour rule and `sort=oldest`, and paging holds still while cases arrive, age and are decided; a possible minor can't be approved; the person sees the rejection code and never the note; two reviewers at once, the second gets `409`; with Redis down an approval changes nothing; the public upload check never reveals a real case |
 | `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
@@ -229,6 +229,8 @@ The [live API docs](https://unseen-1bm.pages.dev/docs) are the best place to bro
 | `PUT` | `/api/cases/me/complaint` | Saves or replaces the case's written complaint, encrypted. Needs `case:write` |
 | `GET` | `/api/cases/me/complaint` | The saved complaint, decrypted. Needs `case:read` |
 | `GET` | `/api/cases/me/dossier` | The whole case as one document for filing; `?format=ncrp-in` adds the fields for cybercrime.gov.in. Needs `case:read` |
+| `PUT` | `/api/cases/me/reports` | Replaces the case's list of takedown reports (up to 20), encrypted, whatever the case's status. Needs `case:write` |
+| `GET` | `/api/cases/me/reports` | The saved list, decrypted; empty if there is none. Needs `case:read` |
 | `POST` | `/api/auth/reviewer-session` | Signs a reviewer in `{ "reviewer_id": "...", "reviewer_key": "..." }`, returns a 15-minute reviewer session |
 | `GET` | `/api/review/cases` | Cases waiting for review, most urgent first; `?sort=`, `?status=`, `?limit=`, `?cursor=`. Needs `review:read` |
 | `GET` | `/api/review/cases/{case_number}` | One case with its hashes, attestation, complaint summary and decision. Needs `review:read` |
@@ -334,6 +336,34 @@ The person can write down what happened, in fields that follow the incident form
 </details>
 
 <details>
+<summary><b>Takedown tracker</b></summary>
+
+People can log the notices they sent to platforms themselves. Unseen doesn't send these and can't see whether they arrived.
+
+```json
+{
+  "reports": [
+    {
+      "platform": "Instagram",
+      "law": "in",
+      "sent_at": "2026-12-27T10:00:00Z",
+      "reference_number": null,
+      "outcome": "waiting",
+      "esafety_notice_at": null
+    }
+  ]
+}
+```
+
+- `law` is `in`, `us`, `gb`, `eu`, `au`, `dmca` or `other`; `outcome` is `waiting`, `removed`, `refused` or `no_reply`. `esafety_notice_at` is only for `au`.
+- `PUT` replaces the whole list. The website reads the list again just before it saves, so a second tab's changes aren't lost.
+- **Encrypted at rest** as one document per case, with `COMPLAINT_ENC_KEY` and the context `unseen/case-reports`. Not even the number of reports is in a column, and a ciphertext moved from another case or from the complaint table doesn't decrypt.
+- It can be changed whatever the case's status is: a notice still counts after a reviewer rejected the case. Reviewers never see it, and it isn't in the dossier.
+- The website works out the deadlines: 2 hours (India), 48 hours (US, UK), 24 hours from eSafety's notice (Australia), days waiting for the rest. They are estimates from the times the person entered.
+
+</details>
+
+<details>
 <summary><b>Webhook pipeline and format</b></summary>
 
 1. `POST /api/hashes` saves the hash **and** queues a `hash.added` job in Redis, in one database transaction: if Redis is down, nothing is saved and the API answers `503`, so the platform never misses a case.
@@ -388,7 +418,7 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 | `CASE_TTL_HOURS` | API | Expires and unblocks sandbox (demo) cases after this many hours (24 on the public demo) |
 | `AUDIT_IP_KEY` | API | Key for the audit log's HMAC of visitors' IPs. Empty = no IP information recorded |
 | `JWT_CASE_KEY` | API | **Required.** 64 random hex characters (32 bytes) that sign case session tokens. The API refuses to start without a valid one. Changing it ends every open session |
-| `COMPLAINT_ENC_KEY` | API | **Required.** 64 random hex characters (32 bytes) that encrypt complaints in the database; must differ from `JWT_CASE_KEY`. The API refuses to start without a valid one. If it is lost or changed, complaints saved before can't be read |
+| `COMPLAINT_ENC_KEY` | API | **Required.** 64 random hex characters (32 bytes) that encrypt complaints and takedown reports in the database; must differ from `JWT_CASE_KEY`. The API refuses to start without a valid one. If it is lost or changed, whatever was saved before can't be read |
 | `REVIEWER_API_KEY` | API | **Required.** 64 random hex characters that reviewers sign in with. Whoever has it can approve and reject real cases |
 | `JWT_REVIEWER_KEY` | API | **Required.** 64 random hex characters that sign reviewer session tokens. Changing it ends every open reviewer session. The API refuses to start if any two of `JWT_CASE_KEY`, `COMPLAINT_ENC_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY` are the same |
 | `PLATFORM_URL` | API | Mock platform address, for the website's upload check |
@@ -422,6 +452,8 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 3, milestone 1: Quick exit, and no cases for images of anyone under 18
 - [x] Phase 3, milestone 2: the whole filing in one `/intake` flow, from the first question to pending review
 - [x] Phase 3, milestone 3: the review queue by priority, no approval for a possible minor, and rejection reasons the person can see
+- [x] Phase 3, milestone 4: takedown notices written in the browser, and a reporting checklist per platform
+- [x] Phase 3, milestone 5: an encrypted tracker for sent notices, with each law's deadline and next step
 
 </details>
 

@@ -1857,3 +1857,257 @@ async fn browsers_may_put_a_complaint() {
     let allowed = headers["access-control-allow-methods"].to_str().unwrap();
     assert!(allowed.contains("PUT"), "{allowed}");
 }
+
+// ---------- the takedown tracker (Phase 3, milestone 5) ----------
+
+const REPORTS: &str = "/api/cases/me/reports";
+
+/// Words that appear in `reports()` and must never be readable in the database.
+const REPORT_WORDS: [&str; 6] = [
+    "Instagram",
+    "पोस्ट",
+    "REF-20261226-77",
+    "no_reply",
+    "esafety",
+    "sent_at",
+];
+
+fn reports() -> Value {
+    json!({ "reports": [
+        {
+            "platform": "Instagram",
+            "law": "in",
+            "sent_at": "2026-12-26T09:30:00Z",
+            "reference_number": "REF-20261226-77",
+            "outcome": "no_reply",
+            "esafety_notice_at": null,
+        },
+        {
+            "platform": "पोस्ट Forum",
+            "law": "au",
+            "sent_at": "2026-12-25T00:00:00Z",
+            "reference_number": null,
+            "outcome": "waiting",
+            "esafety_notice_at": "2026-12-26T01:00:00Z",
+        },
+    ] })
+}
+
+async fn put_reports(app: &Router, token: &str, body: &Value) -> (StatusCode, Value) {
+    let mut req = with_token("PUT", REPORTS, token);
+    req.headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    *req.body_mut() = Body::from(body.to_string());
+    let (status, _, body) = call_from(app, req, fresh_ip()).await;
+    (status, body)
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn takedown_reports_round_trip_and_are_replaced_as_a_whole() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+
+    let (status, headers, empty) = get(&router, &tok, REPORTS).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(empty, json!({ "reports": [], "updated_at": null }));
+
+    let (status, saved) = put_reports(&router, &tok, &reports()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["reports"], reports()["reports"]);
+    let (_, _, read) = get(&router, &tok, REPORTS).await;
+    assert_eq!(read, saved, "the same answer from both");
+
+    let one = json!({ "reports": [reports()["reports"][1]] });
+    let (_, second) = put_reports(&router, &tok, &one).await;
+    assert_eq!(second["reports"], one["reports"]);
+    assert_ne!(second["updated_at"], saved["updated_at"]);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM case_reports WHERE case_id = $1")
+        .bind(case_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    // Refused as a whole: 21 reports, or one bad field.
+    let row = reports()["reports"][0].clone();
+    let many = |n| json!({ "reports": vec![row.clone(); n] });
+    let mut bad = reports();
+    bad["reports"][0]["esafety_notice_at"] = json!("2026-12-26T10:00:00Z");
+    for body in [many(21), bad] {
+        let (status, body) = put_reports(&router, &tok, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (_, _, read) = get(&router, &tok, REPORTS).await;
+    assert_eq!(read, second, "a refused list changes nothing");
+    assert_eq!(
+        put_reports(&router, &tok, &many(20)).await.0,
+        StatusCode::OK
+    );
+    let (status, cleared) = put_reports(&router, &tok, &json!({ "reports": [] })).await;
+    assert_eq!((status, &cleared["reports"]), (StatusCode::OK, &json!([])));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn the_database_never_holds_readable_reports() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    put_reports(&router, &tok, &reports()).await;
+
+    let (ciphertext, nonce): (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT ciphertext, nonce FROM case_reports WHERE case_id = $1")
+            .bind(case_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    let mut everything = String::new();
+    for (table, key) in [
+        ("cases", "id"),
+        ("case_reports", "case_id"),
+        ("audit_logs", "case_id"),
+    ] {
+        let rows: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT row_to_json(t)::text FROM {table} t WHERE {key} = $1"
+        ))
+        .bind(case_id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(!rows.is_empty(), "{table}");
+        everything += &rows.join("\n").to_lowercase();
+    }
+    for word in REPORT_WORDS {
+        assert!(
+            !ciphertext
+                .windows(word.len())
+                .any(|w| w.eq_ignore_ascii_case(word.as_bytes())),
+            "{word} is readable in the ciphertext"
+        );
+        assert!(!everything.contains(&word.to_lowercase()), "{word}");
+    }
+    assert_eq!(
+        audit_rows(&state.pool, case_id).await.last().unwrap(),
+        &(
+            "case.reports_saved".to_string(),
+            json!({ "key_version": 1 })
+        )
+    );
+
+    put_reports(&router, &tok, &reports()).await;
+    let again: Vec<u8> = sqlx::query_scalar("SELECT nonce FROM case_reports WHERE case_id = $1")
+        .bind(case_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_ne!(nonce, again, "a new nonce for every save");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn reports_open_only_for_their_own_case_and_table() {
+    let (state, router, _) = setup().await;
+    let (case_a, _, tok_a) = signed_in_case(&router, &[random_hash()]).await;
+    let (case_b, _, tok_b) = signed_in_case(&router, &[random_hash()]).await;
+    put_reports(&router, &tok_a, &reports()).await;
+
+    let (_, _, b) = get(&router, &tok_b, REPORTS).await;
+    assert_eq!(b["reports"], json!([]), "B never sees A's reports");
+    let own = json!({ "reports": [reports()["reports"][1]] });
+    put_reports(&router, &tok_b, &own).await;
+    let (_, _, a) = get(&router, &tok_a, REPORTS).await;
+    assert_eq!(
+        a["reports"],
+        reports()["reports"],
+        "B's save left A's alone"
+    );
+
+    // Even someone who can write to the database can't show A's reports to B,
+    let refused = json!({ "error": "internal error", "code": "internal" });
+    sqlx::query(
+        r#"UPDATE case_reports b SET ciphertext = a.ciphertext, nonce = a.nonce
+           FROM case_reports a WHERE a.case_id = $1 AND b.case_id = $2"#,
+    )
+    .bind(case_a)
+    .bind(case_b)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, _, body) = get(&router, &tok_b, REPORTS).await;
+    assert_eq!(
+        (status, body),
+        (StatusCode::INTERNAL_SERVER_ERROR, refused.clone())
+    );
+
+    // or swap a case's own complaint and reports.
+    put_complaint(&router, &tok_a, &complaint()).await;
+    sqlx::query(
+        r#"WITH r AS (SELECT * FROM case_reports WHERE case_id = $1),
+                c AS (UPDATE case_reports t SET ciphertext = x.ciphertext, nonce = x.nonce
+                      FROM case_complaints x WHERE x.case_id = $1 AND t.case_id = $1)
+           UPDATE case_complaints t SET ciphertext = r.ciphertext, nonce = r.nonce
+           FROM r WHERE t.case_id = $1"#,
+    )
+    .bind(case_a)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    for path in [REPORTS, COMPLAINT] {
+        let (status, _, body) = get(&router, &tok_a, path).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(body, refused, "{path}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn reports_can_still_change_after_the_case_is_final() {
+    let (state, router, _) = setup().await;
+    for status in ["rejected", "withdrawn", "expired"] {
+        let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+        put_reports(&router, &tok, &reports()).await;
+        sqlx::query("UPDATE cases SET status = $2::case_status WHERE id = $1")
+            .bind(case_id)
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut changed = reports();
+        changed["reports"][0]["outcome"] = json!("removed");
+        let (code, body) = put_reports(&router, &tok, &changed).await;
+        assert_eq!(code, StatusCode::OK, "{status}: {body}");
+        let (_, _, read) = get(&router, &tok, REPORTS).await;
+        assert_eq!(read["reports"], changed["reports"], "{status}");
+        let (code, _) = put_complaint(&router, &tok, &complaint()).await;
+        assert_eq!(code, StatusCode::CONFLICT, "the complaint stays closed");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn report_routes_need_a_session_with_the_right_scope() {
+    let (state, router, _) = setup().await;
+    let (case_id, _, tok) = signed_in_case(&router, &[random_hash()]).await;
+    let (status, body) = put_reports(&router, "not.a.jwt", &reports()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "invalid_token");
+    let (status, _, _) = get(&router, "not.a.jwt", REPORTS).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    put_reports(&router, &tok, &reports()).await;
+    let key = &state.auth.case_jwt_key;
+    let mut claims = session::issue(key, case_id, 0, chrono::Utc::now().timestamp()).claims;
+    claims.scope = vec![SCOPE_READ.into()];
+    let read_only = session::sign(key, &claims);
+    let (status, body) = put_reports(&router, &read_only, &reports()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "insufficient_scope");
+    assert_eq!(get(&router, &read_only, REPORTS).await.0, StatusCode::OK);
+    claims.scope = vec!["case:write".into()];
+    let write_only = session::sign(key, &claims);
+    assert_eq!(
+        get(&router, &write_only, REPORTS).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
