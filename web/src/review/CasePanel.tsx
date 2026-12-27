@@ -7,12 +7,21 @@ import {
   getReviewCase,
   type ComplaintSummary,
   type DecisionRequest,
+  type RejectionCode,
   type ReviewCase,
 } from "../lib/api";
 import { attestationRows } from "../lib/attestation";
 import { describeStatus } from "../lib/caseInfo";
 import { categoryLabel, charCount } from "../lib/complaint";
-import { conflictText, MAX_REASON, reasonProblem, receiptText } from "../lib/review";
+import {
+  conflictText,
+  MAX_REASON,
+  mayShowMinor,
+  noteProblem,
+  receiptText,
+  rejectionLabel,
+  REJECTIONS,
+} from "../lib/review";
 import { useReviewerSession } from "./ReviewerSession";
 import { Time } from "./Time";
 
@@ -63,8 +72,12 @@ export function CasePanel({
 
       <section className="review-block">
         <h3>Attestation</h3>
-        {details.attestation.is_over_18_when_taken === false && (
-          <p className="notice bad">The person who filed this says someone in the images was under 18.</p>
+        {mayShowMinor(details.attestation) && (
+          <p className="notice bad">
+            {details.attestation.is_over_18_when_taken === false
+              ? "The person who filed this says someone in the images was under 18."
+              : "The person who filed this wasn't sure that everyone in the images was 18 or older."}
+          </p>
         )}
         <dl className="complaint-read">
           {attestationRows(details.attestation).map((r) => (
@@ -106,11 +119,20 @@ export function CasePanel({
             <Row term={status.label}>
               <Time at={details.review.reviewed_at} /> by {details.review.reviewed_by}
             </Row>
-            {details.review.reason && <Row term="Reason">{details.review.reason}</Row>}
+            {details.review.rejection_code && (
+              <Row term="Reason, shown to the person">{rejectionLabel(details.review.rejection_code)}</Row>
+            )}
+            {details.review.reason && <Row term="Internal note">{details.review.reason}</Row>}
           </dl>
         </section>
       ) : (
-        <Decide caseNumber={details.case_number} count={count} reviewerId={reviewerId} onDecided={onDecided} />
+        <Decide
+          caseNumber={details.case_number}
+          count={count}
+          minor={mayShowMinor(details.attestation)}
+          reviewerId={reviewerId}
+          onDecided={onDecided}
+        />
       )}
     </>
   );
@@ -149,11 +171,14 @@ function Complaint({ complaint: c }: { complaint: ComplaintSummary }) {
 function Decide({
   caseNumber,
   count,
+  minor,
   reviewerId,
   onDecided,
 }: {
   caseNumber: string;
   count: number;
+  /** May show someone under 18: can only be rejected. */
+  minor: boolean;
   reviewerId: string;
   onDecided: (message: { ok: boolean; text: string }) => void;
 }) {
@@ -161,11 +186,13 @@ function Decide({
   const [step, setStep] = useState<null | "approve" | "reject">(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [reason, setReason] = useState("");
+  const [code, setCode] = useState<RejectionCode | "">(minor ? "possible_minor" : "");
+  const [note, setNote] = useState("");
   const [tried, setTried] = useState(false);
+  const select = useRef<HTMLSelectElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const id = useId();
-  const problem = tried ? reasonProblem(reason) : null;
+  const problem = tried ? noteProblem(code, note) : null;
 
   async function decide(request: DecisionRequest) {
     setBusy(true);
@@ -193,11 +220,9 @@ function Decide({
     e.preventDefault();
     if (busy) return;
     setTried(true);
-    if (reasonProblem(reason)) {
-      box.current?.focus();
-      return;
-    }
-    void decide({ decision: "reject", reason: reason.trim() });
+    if (!code) return select.current?.focus();
+    if (noteProblem(code, note)) return box.current?.focus();
+    void decide({ decision: "reject", rejection_code: code, reason: note.trim() || null });
   }
 
   function cancel() {
@@ -212,12 +237,26 @@ function Decide({
       <h3>Decision</h3>
       {step === null && (
         <>
-          <p className="note">
-            Approving sends the {count === 1 ? "hash" : "hashes"} to partner platforms. Rejecting sends nothing. A case is
-            decided once, and reviewers can't undo it.
-          </p>
+          {minor ? (
+            <p className="notice bad" id={`${id}-minor`}>
+              This case can't be approved, because it may show someone under 18. Reject it as{" "}
+              <b>{rejectionLabel("possible_minor")}</b>: the person is then shown the services made for this.
+            </p>
+          ) : (
+            <p className="note">
+              Approving sends the {count === 1 ? "hash" : "hashes"} to partner platforms. Rejecting sends nothing. If what
+              the person wrote suggests that someone shown was under 18, reject it for that reason. A case is decided
+              once, and reviewers can't undo it.
+            </p>
+          )}
           <div className="row dossier-actions">
-            <button type="button" className="btn primary" onClick={() => setStep("approve")}>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => setStep("approve")}
+              disabled={minor}
+              aria-describedby={minor ? `${id}-minor` : undefined}
+            >
               Approve
             </button>
             <button type="button" className="btn danger" onClick={() => setStep("reject")}>
@@ -240,21 +279,56 @@ function Decide({
       {step === "reject" && (
         <form className="complaint review-reject" onSubmit={reject} noValidate>
           <div className="field">
+            <label htmlFor={`${id}-code`}>Reason for rejecting</label>
+            <select
+              id={`${id}-code`}
+              ref={select}
+              value={code}
+              onChange={(e) => setCode(e.target.value as RejectionCode | "")}
+              disabled={busy}
+              required
+              autoFocus
+              aria-invalid={tried && !code}
+              aria-describedby={tried && !code ? `${id}-code-hint ${id}-code-error` : `${id}-code-hint`}
+            >
+              <option value="">Choose one</option>
+              {REJECTIONS.map((r) => (
+                <option key={r.code} value={r.code}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+            <small id={`${id}-code-hint`}>
+              {code === "possible_minor"
+                ? "The person sees this on their case page, with links to Take It Down and to help in their country."
+                : code === "other"
+                  ? "The person only sees that the case was rejected."
+                  : "The person sees this on their case page, in gentler words."}
+            </small>
+            {tried && !code && (
+              <small id={`${id}-code-error`} className="field-error" role="alert">
+                Choose why this case is rejected.
+              </small>
+            )}
+          </div>
+          <div className="field">
             <div className="field-head">
-              <label htmlFor={id}>Reason for rejecting</label>
-              <span className={`counter${charCount(reason) > MAX_REASON ? " over" : ""}`}>
-                {charCount(reason)} / {MAX_REASON}
+              <label htmlFor={id}>
+                Internal note
+                {code !== "other" && <span className="optional"> (optional)</span>}
+              </label>
+              <span className={`counter${charCount(note) > MAX_REASON ? " over" : ""}`}>
+                {charCount(note)} / {MAX_REASON}
               </span>
             </div>
             <textarea
               id={id}
               ref={box}
               rows={4}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
               disabled={busy}
-              required
-              autoFocus
+              required={code === "other"}
               spellCheck={false}
               autoComplete="off"
               aria-invalid={problem !== null}

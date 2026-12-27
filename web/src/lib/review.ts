@@ -1,5 +1,5 @@
 /** Small pure helpers for the reviewer console. The API checks all of this again. */
-import type { DecisionReceipt, ReviewCase } from "./api";
+import type { Attestation, DecisionReceipt, QueuedCase, RejectionCode, ReviewCase, TriageBand, TriageReason } from "./api";
 import { charCount } from "./complaint";
 
 export const MAX_REASON = 1000;
@@ -16,10 +16,50 @@ export function checkReviewerKey(input: string): string | null {
   return /^[0-9a-f]{64}$/i.test(key) ? key : null;
 }
 
-/** What is wrong with a rejection reason, or null if it can be sent. */
-export function reasonProblem(reason: string): string | null {
-  const n = charCount(reason);
-  if (n === 0) return "Write why this case is rejected.";
+/** Most urgent first, like the API. */
+export const BANDS: { band: TriageBand; label: string }[] = [
+  { band: "possible_minor", label: "Possible minor" },
+  { band: "active_threat", label: "Active threat or long wait" },
+  { band: "already_shared", label: "Already shared" },
+  { band: "other", label: "Other" },
+];
+
+const REASONS: Record<TriageReason, string> = {
+  under_18: "Someone shown was under 18",
+  age_not_sure: "Not sure everyone was 18",
+  active_threat: "Being threatened now",
+  waiting_over_48_hours: "Waiting over 48 hours",
+  already_shared: "Images already shared",
+};
+
+/** Why a case is in its band. */
+export const triageText = (triage: QueuedCase["triage"]) =>
+  triage?.reasons.map((r) => REASONS[r] ?? r).join(", ") || "No urgent answer";
+
+/** The queue split into its bands, keeping the API's order. Bands with no cases are left out. */
+export const groupByBand = (cases: QueuedCase[]) =>
+  BANDS.map((b) => ({ ...b, cases: cases.filter((c) => (c.triage?.band ?? "other") === b.band) })).filter(
+    (b) => b.cases.length > 0,
+  );
+
+/** The API refuses to approve these. */
+export const mayShowMinor = (a: Attestation) => a.is_over_18_when_taken !== true;
+
+export const REJECTIONS: { code: RejectionCode; label: string }[] = [
+  { code: "possible_minor", label: "Someone shown may have been under 18" },
+  { code: "not_authorized", label: "Not the person shown, or not authorised to act for them" },
+  { code: "not_intimate", label: "Not about an intimate image" },
+  { code: "unclear", label: "Too little information, or it contradicts itself" },
+  { code: "misuse", label: "Not a good-faith report" },
+  { code: "other", label: "Another reason" },
+];
+
+export const rejectionLabel = (code: RejectionCode) => REJECTIONS.find((r) => r.code === code)?.label ?? code;
+
+/** What is wrong with a reviewer's note, or null if it can be sent. Only "other" needs one. */
+export function noteProblem(code: RejectionCode | "", note: string): string | null {
+  const n = charCount(note);
+  if (n === 0) return code === "other" ? "Write why this case is rejected." : null;
   return n > MAX_REASON ? `That's ${n} characters. The most is ${MAX_REASON}.` : null;
 }
 

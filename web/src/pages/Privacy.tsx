@@ -88,6 +88,11 @@ export default function Privacy() {
                 time a reviewer opens your case is recorded in the audit log.
               </li>
               <li>
+                <strong>A reviewer's decision</strong>, if you send your case for review: who decided, when, and if it
+                was rejected, why. You see the reason on your case page. The reviewer can also write an internal note,
+                which is stored without the extra encryption and which your case page doesn't show.
+              </li>
+              <li>
                 <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.
               </li>
               <li>

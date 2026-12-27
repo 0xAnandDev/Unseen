@@ -1,12 +1,14 @@
 //! The review queue: a person looks at each intake case before any platform hears of it.
 //!
-//! - `GET /api/review/cases` lists cases by status, longest waiting first.
+//! - `GET /api/review/cases` lists cases: the waiting ones by priority band (see
+//!   [`TriageBand`]) or longest waiting first, decided ones oldest first.
 //! - `GET /api/review/cases/{case_number}` shows one, with its fingerprints and the parts
 //!   of the complaint a decision needs. Each look is written to the audit log.
 //! - `POST /api/review/cases/{case_number}/decision` approves or rejects it, once.
 //!
 //! Reviewers only see cases the person has sent for review and not withdrawn since
-//! ([`REVIEWABLE`]). There is no image to show: Unseen never has one.
+//! ([`REVIEWABLE`]). There is no image to show: Unseen never has one. A case that may show
+//! someone under 18 can only be rejected.
 //!
 //! Approving queues one `hash.added` webhook per fingerprint before the decision is
 //! committed. If Redis can't take them, the case stays `pending_review` and the answer is
@@ -19,7 +21,7 @@ use axum::{
     extract::State,
     http::{HeaderName, HeaderValue},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::{IntoParams, ToSchema};
@@ -44,10 +46,31 @@ pub const REVIEWABLE: [CaseStatus; 3] = [
 ];
 pub const DEFAULT_LIMIT: i64 = 25;
 pub const MAX_LIMIT: i64 = 100;
+/// A case that has waited longer than this moves up to the second band, so that a steady
+/// stream of urgent cases can't keep the others waiting forever.
+pub const LONG_WAIT: TimeDelta = TimeDelta::hours(48);
 /// How long an approval waits for Redis to show it is up.
 const REDIS_CHECK: Duration = Duration::from_secs(3);
 /// Longest `reason`, in characters.
 pub const MAX_REASON: usize = 1000;
+
+/// Why a case was rejected. Unlike the reviewer's own `reason`, the person sees this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
+#[sqlx(type_name = "rejection_code", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionCode {
+    /// Someone shown was, or may have been, under 18. The person is shown services for that.
+    PossibleMinor,
+    /// The person isn't the one shown, or authorised to act for them.
+    NotAuthorized,
+    /// What is described isn't an intimate image.
+    NotIntimate,
+    /// The answers and details are too few, or contradict each other.
+    Unclear,
+    /// Not a good-faith report.
+    Misuse,
+    Other,
+}
 
 fn check_reviewable(status: CaseStatus) -> Result<(), ApiError> {
     if REVIEWABLE.contains(&status) {
@@ -61,23 +84,108 @@ fn check_reviewable(status: CaseStatus) -> Result<(), ApiError> {
 
 // ---------- GET /api/review/cases ----------
 
+/// How urgent a waiting case is, most urgent first. Worked out when the queue is loaded,
+/// from the person's own answers and how long they have waited; never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageBand {
+    /// The age answer isn't a clear "18 or older" (only in cases opened with `2026-12-v1`).
+    PossibleMinor,
+    /// Someone is making threats, or the case has waited more than 48 hours.
+    ActiveThreat,
+    /// The images have been shared.
+    AlreadyShared,
+    Other,
+}
+
+impl TriageBand {
+    /// The numbers the queue's SQL gives the bands.
+    fn from_number(n: i16) -> TriageBand {
+        match n {
+            1 => TriageBand::PossibleMinor,
+            2 => TriageBand::ActiveThreat,
+            3 => TriageBand::AlreadyShared,
+            _ => TriageBand::Other,
+        }
+    }
+}
+
+/// What put a case in its band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageReason {
+    /// The person said someone shown was under 18.
+    #[serde(rename = "under_18")]
+    Under18,
+    /// The person wasn't sure everyone shown was 18 or older.
+    AgeNotSure,
+    ActiveThreat,
+    #[serde(rename = "waiting_over_48_hours")]
+    WaitingOver48Hours,
+    AlreadyShared,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Triage {
+    pub band: TriageBand,
+    /// Everything that puts the case in this band. Empty for `other`.
+    pub reasons: Vec<TriageReason>,
+}
+
+impl Triage {
+    fn new(band: TriageBand, case: &QueuedCase, long_wait_before: DateTime<Utc>) -> Triage {
+        let mut reasons = Vec::new();
+        match band {
+            TriageBand::PossibleMinor => {
+                reasons.push(match case.attestation.is_over_18_when_taken {
+                    Some(_) => TriageReason::Under18,
+                    None => TriageReason::AgeNotSure,
+                });
+            }
+            TriageBand::ActiveThreat => {
+                if case.attestation.active_threat == Some(true) {
+                    reasons.push(TriageReason::ActiveThreat);
+                }
+                if case.status_changed_at < long_wait_before {
+                    reasons.push(TriageReason::WaitingOver48Hours);
+                }
+            }
+            TriageBand::AlreadyShared => reasons.push(TriageReason::AlreadyShared),
+            TriageBand::Other => {}
+        }
+        Triage { band, reasons }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueSort {
+    /// By band, and longest waiting first within a band. Only for `pending_review`.
+    Triage,
+    /// Longest waiting first, whatever the band.
+    Oldest,
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct QueueQuery {
     /// `pending_review` (the default), `approved` or `rejected`.
     #[param(inline = false, example = "pending_review")]
     pub status: Option<CaseStatus>,
+    /// `triage` (the default for `pending_review`) or `oldest` (the only order for decided cases).
+    #[param(inline = false, example = "triage")]
+    pub sort: Option<QueueSort>,
     /// Cases per page, 1 to 100. Default 25.
     #[param(minimum = 1, maximum = 100, example = 25)]
     pub limit: Option<i64>,
-    /// `next_cursor` from the page before.
+    /// `next_cursor` from the page before, with the same `sort` and `status`.
     pub cursor: Option<String>,
 }
 
 /// One page of the queue.
 #[derive(Serialize, ToSchema)]
 pub struct ReviewQueue {
-    /// In the order they reached this status, oldest first.
+    /// In the order asked for.
     pub cases: Vec<QueuedCase>,
     /// Pass as `cursor` for the next page; `null` on the last one.
     pub next_cursor: Option<String>,
@@ -96,29 +204,77 @@ pub struct QueuedCase {
     pub hash_count: i64,
     /// Whether the person saved a written complaint.
     pub has_complaint: bool,
+    /// How urgent it is, and why. `null` once the case is decided.
+    #[sqlx(skip)]
+    pub triage: Option<Triage>,
     #[sqlx(flatten)]
     pub attestation: AttestationRecord,
+    /// Its band's number, 1 to 4.
+    #[serde(skip)]
+    band: i16,
 }
 
-/// Where a page ended: `<microseconds>.<case number>`. The case number breaks ties, and the
-/// time is kept in the cursor because a case that gets decided meanwhile changes its own.
-fn cursor_after(case: &QueuedCase) -> String {
-    format!(
-        "{}.{}",
-        case.status_changed_at.timestamp_micros(),
-        case.case_number
-    )
+/// Where a page ended. The case number breaks ties, and the time is kept in the cursor
+/// because a case that gets decided meanwhile changes its own.
+///
+/// - `oldest`: `<microseconds>.<case number>`
+/// - `triage`: `<loaded at>.<band>.<microseconds>.<case number>`. Every page is worked out
+///   as of the moment the first one was loaded. So a case can't change band between two
+///   pages, and one sent for review since then waits for the next refresh instead of
+///   appearing in some bands and not in others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cursor {
+    /// Only for `triage`: when the first page was loaded, and the last case's band.
+    triage: Option<(DateTime<Utc>, i16)>,
+    waiting_since: DateTime<Utc>,
+    case_number: String,
 }
 
-fn parse_cursor(cursor: &str) -> Option<(DateTime<Utc>, String)> {
-    let (micros, number) = cursor.split_once('.')?;
-    Some((
-        DateTime::from_timestamp_micros(micros.parse().ok()?)?,
-        credentials::normalize_case_number(number)?,
-    ))
+impl Cursor {
+    fn encode(&self) -> String {
+        let end = format!(
+            "{}.{}",
+            self.waiting_since.timestamp_micros(),
+            self.case_number
+        );
+        match self.triage {
+            Some((loaded_at, band)) => format!("{}.{band}.{end}", loaded_at.timestamp_micros()),
+            None => end,
+        }
+    }
+
+    /// `None` for junk, and for a cursor of the other sort.
+    fn parse(cursor: &str, sort: QueueSort) -> Option<Cursor> {
+        let parts: Vec<&str> = cursor.split('.').collect();
+        let (triage, micros, number) = match (sort, parts.as_slice()) {
+            (QueueSort::Oldest, [micros, number]) => (None, micros, number),
+            (QueueSort::Triage, [loaded_at, band, micros, number]) => {
+                let band = band.parse().ok().filter(|b| (1..=4).contains(b))?;
+                (Some((parse_micros(loaded_at)?, band)), micros, number)
+            }
+            _ => return None,
+        };
+        Some(Cursor {
+            triage,
+            waiting_since: parse_micros(micros)?,
+            case_number: credentials::normalize_case_number(number)?,
+        })
+    }
 }
 
-/// Cases waiting for review, longest waiting first. `status` also lists decided ones.
+/// Microseconds since 1970, up to the year 2100: Postgres can't hold every time chrono can.
+fn parse_micros(s: &str) -> Option<DateTime<Utc>> {
+    let micros: i64 = s.parse().ok()?;
+    (0..4_102_444_800_000_000)
+        .contains(&micros)
+        .then(|| DateTime::from_timestamp_micros(micros))?
+}
+
+/// Cases waiting for review, most urgent first.
+///
+/// Possible minors come first, then active threats and cases waiting more than 48 hours,
+/// then images already shared, then the rest. Within a band, longest waiting first.
+/// `sort=oldest` ignores the bands. `status` also lists decided cases.
 #[utoipa::path(
     get,
     path = "/api/review/cases",
@@ -128,7 +284,7 @@ fn parse_cursor(cursor: &str) -> Option<(DateTime<Utc>, String)> {
     responses(
         (status = 200, description = "One page of cases", body = ReviewQueue,
             headers(("Cache-Control" = String, description = "`no-store`"))),
-        (status = 400, description = "Another `status`, a `limit` outside 1 to 100, or a bad `cursor`", body = ErrorBody),
+        (status = 400, description = "Another `status`, a `limit` outside 1 to 100, `sort=triage` for decided cases, or a `cursor` that is bad or from another `sort`", body = ErrorBody),
         (status = 401, description = "No valid reviewer session (`code`: `invalid_token`)", body = ErrorBody),
         (status = 403, description = "The session lacks `review:read` (`insufficient_scope`)", body = ErrorBody),
     )
@@ -151,41 +307,90 @@ pub async fn list_cases(
             "limit must be between 1 and {MAX_LIMIT}"
         )));
     }
+    let waiting = status == CaseStatus::PendingReview;
+    let sort = match query.sort {
+        Some(QueueSort::Triage) if !waiting => {
+            return Err(ApiError::BadRequest(
+                "sort=triage is only for status=pending_review".into(),
+            ));
+        }
+        Some(sort) => sort,
+        None if waiting => QueueSort::Triage,
+        None => QueueSort::Oldest,
+    };
     let after = match query.cursor.as_deref() {
         None => None,
         Some(c) => Some(
-            parse_cursor(c)
+            Cursor::parse(c, sort)
                 .ok_or_else(|| ApiError::BadRequest("cursor is not a next_cursor value".into()))?,
         ),
     };
-    let (after_time, after_number) = after.unzip();
 
+    // By the database's clock, which also set the times it is compared with.
+    let loaded_at = match after.as_ref().and_then(|c| c.triage) {
+        Some((loaded_at, _)) => loaded_at,
+        None => {
+            sqlx::query_scalar("SELECT now()")
+                .fetch_one(&state.pool)
+                .await?
+        }
+    };
+    let long_wait_before = loaded_at - LONG_WAIT;
+    let triage = sort == QueueSort::Triage;
+
+    // `$3` turns the bands off: then every case sorts as if it were in the same one.
     // One more than asked for, to know whether there is a next page.
     let mut cases: Vec<QueuedCase> = sqlx::query_as(
         r#"
-        SELECT c.case_number, c.status, c.created_at, c.status_changed_at,
-               (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
-               EXISTS (SELECT 1 FROM case_complaints x WHERE x.case_id = c.id) AS has_complaint,
-               a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
-               a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
-               a.attested_at
-        FROM cases c
-        JOIN case_attestations a ON a.case_id = c.id
-        WHERE c.kind = 'intake' AND c.status = $1
-          AND ($2::timestamptz IS NULL OR (c.status_changed_at, c.case_number) > ($2, $3))
-        ORDER BY c.status_changed_at, c.case_number
-        LIMIT $4
+        SELECT * FROM (
+            SELECT c.case_number, c.status, c.created_at, c.status_changed_at,
+                   (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
+                   EXISTS (SELECT 1 FROM case_complaints x WHERE x.case_id = c.id) AS has_complaint,
+                   a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
+                   a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
+                   a.attested_at,
+                   CASE WHEN a.is_over_18_when_taken IS NOT TRUE THEN 1
+                        WHEN a.active_threat IS TRUE OR c.status_changed_at < $2 THEN 2
+                        WHEN a.shared_without_consent THEN 3
+                        ELSE 4
+                   END::smallint AS band
+            FROM cases c
+            JOIN case_attestations a ON a.case_id = c.id
+            WHERE c.kind = 'intake' AND c.status = $1
+        ) q
+        WHERE (NOT $3 OR status_changed_at <= $4)
+          AND ($6::timestamptz IS NULL
+               OR (CASE WHEN $3 THEN band ELSE 0 END, status_changed_at, case_number) > ($5, $6, $7))
+        ORDER BY CASE WHEN $3 THEN band ELSE 0 END, status_changed_at, case_number
+        LIMIT $8
         "#,
     )
     .bind(status)
-    .bind(after_time)
-    .bind(after_number)
+    .bind(long_wait_before)
+    .bind(triage)
+    .bind(loaded_at)
+    .bind(after.as_ref().and_then(|c| c.triage).map_or(0, |t| t.1))
+    .bind(after.as_ref().map(|c| c.waiting_since))
+    .bind(after.as_ref().map(|c| c.case_number.as_str()))
     .bind(limit + 1)
     .fetch_all(&state.pool)
     .await?;
     let more = cases.len() as i64 > limit;
     cases.truncate(limit as usize);
-    let next_cursor = cases.last().filter(|_| more).map(cursor_after);
+    if waiting {
+        for case in &mut cases {
+            let band = TriageBand::from_number(case.band);
+            case.triage = Some(Triage::new(band, case, long_wait_before));
+        }
+    }
+    let next_cursor = cases.last().filter(|_| more).map(|last| {
+        Cursor {
+            triage: triage.then_some((loaded_at, last.band)),
+            waiting_since: last.status_changed_at,
+            case_number: last.case_number.clone(),
+        }
+        .encode()
+    });
     Ok((NO_STORE, Json(ReviewQueue { cases, next_cursor })))
 }
 
@@ -250,6 +455,10 @@ pub struct ReviewRecord {
     #[schema(example = "asha.r")]
     pub reviewed_by: String,
     pub reviewed_at: DateTime<Utc>,
+    /// Why it was rejected, as the person is told. `null` for approvals, and for rejections
+    /// from before these codes.
+    pub rejection_code: Option<RejectionCode>,
+    /// The reviewer's own words. The person doesn't see them.
     pub reason: Option<String>,
 }
 
@@ -263,6 +472,7 @@ struct CaseRow {
     reviewed_by: Option<String>,
     reviewed_at: Option<DateTime<Utc>>,
     review_reason: Option<String>,
+    rejection_code: Option<RejectionCode>,
     #[sqlx(flatten)]
     attestation: AttestationRecord,
 }
@@ -302,7 +512,7 @@ pub async fn get_case(
     let row: Option<CaseRow> = sqlx::query_as(
         r#"
         SELECT c.id, c.case_number, c.status, c.created_at, c.status_changed_at,
-               c.reviewed_by, c.reviewed_at, c.review_reason,
+               c.reviewed_by, c.reviewed_at, c.review_reason, c.rejection_code,
                a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
                a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
                a.attested_at
@@ -343,6 +553,7 @@ pub async fn get_case(
         (Some(reviewed_by), Some(reviewed_at)) => Some(ReviewRecord {
             reviewed_by,
             reviewed_at,
+            rejection_code: row.rejection_code,
             reason: row.review_reason,
         }),
         _ => None,
@@ -385,8 +596,12 @@ impl Decision {
 #[serde(deny_unknown_fields)]
 pub struct DecisionRequest {
     pub decision: Decision,
-    /// Required to reject, optional to approve. Stored readable next to the case (unlike the
-    /// complaint, which is encrypted), so keep personal details out of it.
+    /// Why the case is rejected. The person is shown what it means. Left out, it is `other`.
+    /// Not allowed when approving.
+    pub rejection_code: Option<RejectionCode>,
+    /// The reviewer's own words, never shown to the person. Required to reject with `other`,
+    /// otherwise optional. Stored readable next to the case (unlike the complaint, which is
+    /// encrypted), so keep personal details out of it.
     #[schema(
         max_length = 1000,
         example = "The attestation and the complaint contradict each other"
@@ -395,6 +610,17 @@ pub struct DecisionRequest {
 }
 
 impl DecisionRequest {
+    /// The rejection code, `None` for an approval.
+    fn checked_code(&self) -> Result<Option<RejectionCode>, ApiError> {
+        match self.decision {
+            Decision::Reject => Ok(Some(self.rejection_code.unwrap_or(RejectionCode::Other))),
+            Decision::Approve if self.rejection_code.is_some() => Err(ApiError::Unprocessable(
+                "an approval has no rejection_code".into(),
+            )),
+            Decision::Approve => Ok(None),
+        }
+    }
+
     /// The reason, trimmed; blank counts as none.
     fn checked_reason(&self) -> Result<Option<&str>, ApiError> {
         let reason = self
@@ -402,8 +628,10 @@ impl DecisionRequest {
             .as_deref()
             .map(str::trim)
             .filter(|r| !r.is_empty());
-        if self.decision == Decision::Reject && reason.is_none() {
-            return Err(ApiError::Unprocessable("a rejection needs a reason".into()));
+        if self.checked_code()? == Some(RejectionCode::Other) && reason.is_none() {
+            return Err(ApiError::Unprocessable(
+                "a rejection needs a rejection_code other than \"other\", or a reason".into(),
+            ));
         }
         if let Some(n) = reason
             .map(|r| r.chars().count())
@@ -440,6 +668,8 @@ pub struct DecisionReceipt {
 /// Approve or reject a case that is `pending_review`. Each case is decided once: if two
 /// reviewers answer at the same time, the second gets `409`. Approving queues a `hash.added`
 /// webhook for every fingerprint; rejecting queues nothing.
+///
+/// A case whose age answer isn't a clear "18 or older" can't be approved.
 #[utoipa::path(
     post,
     path = "/api/review/cases/{case_number}/decision",
@@ -453,7 +683,7 @@ pub struct DecisionReceipt {
         (status = 403, description = "The session lacks `review:write` (`insufficient_scope`)", body = ErrorBody),
         (status = 404, description = "No intake case with this number", body = ErrorBody),
         (status = 409, description = "The case is not `pending_review`: already decided, withdrawn, or not sent for review", body = ErrorBody),
-        (status = 422, description = "A rejection without a `reason`, a `reason` over 1000 characters, or the body has the wrong shape", body = ErrorBody),
+        (status = 422, description = "Approving a case that may show someone under 18, a rejection with neither a `reason` nor a `rejection_code`, a `reason` over 1000 characters, or the body has the wrong shape", body = ErrorBody),
         (status = 503, description = "The platform notifications could not be queued; the case is still `pending_review`", body = ErrorBody),
     )
 )]
@@ -465,6 +695,7 @@ pub async fn decide(
     Body(body): Body<DecisionRequest>,
 ) -> Result<Json<DecisionReceipt>, ApiError> {
     session.require(SCOPE_WRITE)?;
+    let rejection_code = body.checked_code()?;
     let reason = body.checked_reason()?;
     let number = credentials::normalize_case_number(&case_number).ok_or_else(no_such_case)?;
     if body.decision == Decision::Approve {
@@ -474,12 +705,18 @@ pub async fn decide(
     }
 
     let mut tx = state.pool.begin().await?;
-    let case_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM cases WHERE case_number = $1 AND kind = 'intake'")
-            .bind(&number)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let case_id = case_id.ok_or_else(no_such_case)?;
+    let case: Option<(Uuid, bool)> = sqlx::query_as(
+        r#"
+        SELECT c.id, a.is_over_18_when_taken IS NOT TRUE
+        FROM cases c
+        LEFT JOIN case_attestations a ON a.case_id = c.id
+        WHERE c.case_number = $1 AND c.kind = 'intake'
+        "#,
+    )
+    .bind(&number)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (case_id, possible_minor) = case.ok_or_else(no_such_case)?;
     // Writes the audit row too, with the reviewer as the actor.
     let moved = cases::transition(
         &mut tx,
@@ -489,13 +726,26 @@ pub async fn decide(
         &ip.reviewer(&state, &session.reviewer_id),
     )
     .await?;
+    // After the move, so that a case that isn't waiting gets its 409. Nothing is committed.
+    if possible_minor && body.decision == Decision::Approve {
+        return Err(ApiError::Unprocessable(
+            "this case may show someone under 18, so it can't be approved: reject it with \
+             rejection_code possible_minor"
+                .into(),
+        ));
+    }
     sqlx::query(
-        "UPDATE cases SET reviewed_by = $2, reviewed_at = $3, review_reason = $4 WHERE id = $1",
+        r#"
+        UPDATE cases
+        SET reviewed_by = $2, reviewed_at = $3, review_reason = $4, rejection_code = $5
+        WHERE id = $1
+        "#,
     )
     .bind(case_id)
     .bind(&session.reviewer_id)
     .bind(moved.status_changed_at)
     .bind(reason)
+    .bind(rejection_code)
     .execute(&mut *tx)
     .await?;
     queue_platform_event(&state, case_id, &moved).await?;
@@ -525,13 +775,33 @@ mod tests {
             json!({ "decision": "reject" }),
             json!({ "decision": "reject", "reason": null }),
             json!({ "decision": "reject", "reason": " \n " }),
+            json!({ "decision": "reject", "rejection_code": "other" }),
         ] {
             assert!(request(body).unwrap().checked_reason().is_err());
         }
+        let r =
+            request(json!({ "decision": "reject", "rejection_code": "possible_minor" })).unwrap();
+        assert_eq!(r.checked_reason().unwrap(), None, "the code says enough");
         let r = request(json!({ "decision": "reject", "reason": " not theirs " })).unwrap();
         assert_eq!(r.checked_reason().unwrap(), Some("not theirs"));
         let r = request(json!({ "decision": "approve" })).unwrap();
         assert_eq!(r.checked_reason().unwrap(), None);
+    }
+
+    #[test]
+    fn only_rejections_have_a_code_and_the_old_form_counts_as_other() {
+        let code = |v| request(v).unwrap().checked_code();
+        assert_eq!(
+            code(json!({ "decision": "reject", "reason": "x" })).unwrap(),
+            Some(RejectionCode::Other)
+        );
+        assert_eq!(
+            code(json!({ "decision": "reject", "rejection_code": "misuse" })).unwrap(),
+            Some(RejectionCode::Misuse)
+        );
+        assert_eq!(code(json!({ "decision": "approve" })).unwrap(), None);
+        assert!(code(json!({ "decision": "approve", "rejection_code": "misuse" })).is_err());
+        assert!(request(json!({ "decision": "reject", "rejection_code": "nope" })).is_err());
     }
 
     #[test]
@@ -553,17 +823,41 @@ mod tests {
 
     #[test]
     fn cursors_are_read_back_exactly_and_junk_is_refused() {
-        let (t, number) = parse_cursor("1766170000123456.UNS-7K4Q-9M2X-ZP3D").unwrap();
-        assert_eq!(t.timestamp_micros(), 1_766_170_000_123_456);
-        assert_eq!(number, "UNS-7K4Q-9M2X-ZP3D");
+        let number = "UNS-7K4Q-9M2X-ZP3D";
+        let time = |micros| DateTime::from_timestamp_micros(micros).unwrap();
+        let oldest = Cursor {
+            triage: None,
+            waiting_since: time(1_766_170_000_123_456),
+            case_number: number.into(),
+        };
+        let triage = Cursor {
+            triage: Some((time(1_766_180_000_654_321), 3)),
+            ..oldest.clone()
+        };
+        assert_eq!(oldest.encode(), format!("1766170000123456.{number}"));
+        for (cursor, sort, other) in [
+            (oldest, QueueSort::Oldest, QueueSort::Triage),
+            (triage, QueueSort::Triage, QueueSort::Oldest),
+        ] {
+            let text = cursor.encode();
+            assert_eq!(Cursor::parse(&text, sort).unwrap(), cursor);
+            assert_eq!(Cursor::parse(&text, other), None, "from the other sort");
+        }
         for junk in [
             "",
             "1",
             "x.UNS-7K4Q-9M2X-ZP3D",
             "1.nope",
-            "99999999999999999999.UNS-7K4Q-9M2X-ZP3D",
+            "-1.UNS-7K4Q-9M2X-ZP3D",
+            "9000000000000000000.UNS-7K4Q-9M2X-ZP3D",
+            "1.0.1.UNS-7K4Q-9M2X-ZP3D",
+            "1.5.1.UNS-7K4Q-9M2X-ZP3D",
+            "9000000000000000000.1.1.UNS-7K4Q-9M2X-ZP3D",
+            "1.1.1.1.UNS-7K4Q-9M2X-ZP3D",
         ] {
-            assert!(parse_cursor(junk).is_none(), "{junk}");
+            for sort in [QueueSort::Oldest, QueueSort::Triage] {
+                assert_eq!(Cursor::parse(junk, sort), None, "{junk}");
+            }
         }
     }
 }

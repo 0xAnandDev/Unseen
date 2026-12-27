@@ -184,7 +184,12 @@ export interface CaseView {
   created_at: string;
 }
 
+/** Why a reviewer rejected a case. The person sees its wording, never the reviewer's own note. */
+export type RejectionCode = "possible_minor" | "not_authorized" | "not_intimate" | "unclear" | "misuse" | "other";
+
 export interface CaseDetails extends CaseView {
+  /** null = not rejected, or rejected before there were codes. */
+  rejection_code: RejectionCode | null;
   hash_count: number;
   attestation_version: string | null;
   attested_at: string | null;
@@ -351,6 +356,11 @@ export interface ReviewerSessionToken extends CaseSessionToken {
 
 export type AttestationRecord = Attestation & { attested_at: string };
 
+export type TriageBand = "possible_minor" | "active_threat" | "already_shared" | "other";
+export type TriageReason = "under_18" | "age_not_sure" | "active_threat" | "waiting_over_48_hours" | "already_shared";
+/** "triage" = by band, then longest waiting. "oldest" = longest waiting, whatever the band. */
+export type QueueSort = "triage" | "oldest";
+
 /** A case in the queue: no fingerprints and no complaint text. */
 export interface QueuedCase {
   case_number: string;
@@ -360,6 +370,8 @@ export interface QueuedCase {
   status_changed_at: string;
   hash_count: number;
   has_complaint: boolean;
+  /** Worked out when the queue was loaded. null once the case is decided. */
+  triage: { band: TriageBand; reasons: TriageReason[] } | null;
   attestation: AttestationRecord;
 }
 
@@ -391,10 +403,17 @@ export interface ReviewCase {
   attestation: AttestationRecord;
   complaint: ComplaintSummary | null;
   /** null while the case waits. */
-  review: { reviewed_by: string; reviewed_at: string; reason: string | null } | null;
+  review: {
+    reviewed_by: string;
+    reviewed_at: string;
+    rejection_code: RejectionCode | null;
+    reason: string | null;
+  } | null;
 }
 
-export type DecisionRequest = { decision: "approve" } | { decision: "reject"; reason: string };
+export type DecisionRequest =
+  | { decision: "approve" }
+  | { decision: "reject"; rejection_code: RejectionCode; reason: string | null };
 
 export interface DecisionReceipt {
   case_number: string;
@@ -411,10 +430,10 @@ export const startReviewerSession = (reviewerId: string, reviewerKey: string) =>
     cache: "no-store",
   });
 
-/** GET /api/review/cases: one page of cases waiting for review, longest waiting first. */
-export const getReviewQueue = (token: string, cursor: string | null = null) =>
+/** GET /api/review/cases: one page of cases waiting for review. A cursor only works with the sort it came from. */
+export const getReviewQueue = (token: string, sort: QueueSort, cursor: string | null = null) =>
   call<ReviewQueue>(
-    `/api/review/cases?status=pending_review${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`,
+    `/api/review/cases?status=pending_review&sort=${sort}${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`,
     bearer(token, "GET"),
   );
 

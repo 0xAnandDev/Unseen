@@ -126,12 +126,12 @@ describe("reviewer endpoints", () => {
 
   it("reads the pending queue page by page, and one case, uncached", async () => {
     const mock = answer(200, {});
-    await getReviewQueue("tok");
-    await getReviewQueue("tok", "17.UNS-1&x");
+    await getReviewQueue("tok", "triage");
+    await getReviewQueue("tok", "oldest", "17.UNS-1&x");
     await getReviewCase("tok", "UNS-1");
     expect(mock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/review/cases?status=pending_review",
-      "/api/review/cases?status=pending_review&cursor=17.UNS-1%26x",
+      "/api/review/cases?status=pending_review&sort=triage",
+      "/api/review/cases?status=pending_review&sort=oldest&cursor=17.UNS-1%26x",
       "/api/review/cases/UNS-1",
     ]);
     for (const [, init] of mock.mock.calls) {
@@ -142,10 +142,10 @@ describe("reviewer endpoints", () => {
   it("sends exactly the decision: the API refuses fields it doesn't know", async () => {
     const mock = answer(200, {});
     await decideCase("tok", "UNS-1", { decision: "approve" });
-    await decideCase("tok", "UNS-1", { decision: "reject", reason: "why" });
+    await decideCase("tok", "UNS-1", { decision: "reject", rejection_code: "other", reason: "why" });
     expect(mock.mock.calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([
       { decision: "approve" },
-      { decision: "reject", reason: "why" },
+      { decision: "reject", rejection_code: "other", reason: "why" },
     ]);
     const [url, init] = mock.mock.calls[0];
     expect(`${init.method} ${url}`).toBe("POST /api/review/cases/UNS-1/decision");

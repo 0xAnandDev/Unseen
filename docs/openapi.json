@@ -1177,7 +1177,8 @@
         "tags": [
           "review"
         ],
-        "summary": "Cases waiting for review, longest waiting first. `status` also lists decided ones.",
+        "summary": "Cases waiting for review, most urgent first.",
+        "description": "Possible minors come first, then active threats and cases waiting more than 48 hours,\nthen images already shared, then the rest. Within a band, longest waiting first.\n`sort=oldest` ignores the bands. `status` also lists decided cases.",
         "operationId": "list_cases",
         "parameters": [
           {
@@ -1189,6 +1190,16 @@
               "$ref": "#/components/schemas/CaseStatus"
             },
             "example": "pending_review"
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "`triage` (the default for `pending_review`) or `oldest` (the only order for decided cases).",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/QueueSort"
+            },
+            "example": "triage"
           },
           {
             "name": "limit",
@@ -1206,7 +1217,7 @@
           {
             "name": "cursor",
             "in": "query",
-            "description": "`next_cursor` from the page before.",
+            "description": "`next_cursor` from the page before, with the same `sort` and `status`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1233,7 +1244,7 @@
             }
           },
           "400": {
-            "description": "Another `status`, a `limit` outside 1 to 100, or a bad `cursor`",
+            "description": "Another `status`, a `limit` outside 1 to 100, `sort=triage` for decided cases, or a `cursor` that is bad or from another `sort`",
             "content": {
               "application/json": {
                 "schema": {
@@ -1382,6 +1393,7 @@
           "review"
         ],
         "summary": "Approve or reject a case that is `pending_review`. Each case is decided once: if two\nreviewers answer at the same time, the second gets `409`. Approving queues a `hash.added`\nwebhook for every fingerprint; rejecting queues nothing.",
+        "description": "A case whose age answer isn't a clear \"18 or older\" can't be approved.",
         "operationId": "decide",
         "parameters": [
           {
@@ -1460,7 +1472,7 @@
             "$ref": "#/components/responses/PayloadTooLarge"
           },
           "422": {
-            "description": "A rejection without a `reason`, a `reason` over 1000 characters, or the body has the wrong shape",
+            "description": "Approving a case that may show someone under 18, a rejection with neither a `reason` nor a `rejection_code`, a `reason` over 1000 characters, or the body has the wrong shape",
             "content": {
               "application/json": {
                 "schema": {
@@ -1704,6 +1716,17 @@
             ],
             "format": "date-time",
             "description": "When the recovery PIN was last changed; `null` if never."
+          },
+          "rejection_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RejectionCode",
+                "description": "Why a reviewer rejected the case: `null` if it isn't rejected, or was before these\ncodes. The reviewer's own words are never sent here."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "session_expires_at": {
             "type": "string",
@@ -2029,12 +2052,23 @@
           "decision": {
             "$ref": "#/components/schemas/Decision"
           },
+          "rejection_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RejectionCode",
+                "description": "Why the case is rejected. The person is shown what it means. Left out, it is `other`.\nNot allowed when approving."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Required to reject, optional to approve. Stored readable next to the case (unlike the\ncomplaint, which is encrypted), so keep personal details out of it.",
+            "description": "The reviewer's own words, never shown to the person. Required to reject with `other`,\notherwise optional. Stored readable next to the case (unlike the complaint, which is\nencrypted), so keep personal details out of it.",
             "example": "The attestation and the complaint contradict each other",
             "maxLength": 1000
           }
@@ -2503,10 +2537,33 @@
             "type": "boolean",
             "description": "Whether the person saved a written complaint."
           },
+          "triage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Triage",
+                "description": "How urgent it is, and why. `null` once the case is decided."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "attestation": {
             "$ref": "#/components/schemas/AttestationRecord"
           }
         }
+      },
+      "RejectionCode": {
+        "type": "string",
+        "description": "Why a case was rejected. Unlike the reviewer's own `reason`, the person sees this one.",
+        "enum": [
+          "possible_minor",
+          "not_authorized",
+          "not_intimate",
+          "unclear",
+          "misuse",
+          "other"
+        ]
       },
       "ReviewCase": {
         "type": "object",
@@ -2586,7 +2643,7 @@
             "items": {
               "$ref": "#/components/schemas/QueuedCase"
             },
-            "description": "In the order they reached this status, oldest first."
+            "description": "In the order asked for."
           },
           "next_cursor": {
             "type": [
@@ -2613,11 +2670,23 @@
             "type": "string",
             "format": "date-time"
           },
+          "rejection_code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RejectionCode",
+                "description": "Why it was rejected, as the person is told. `null` for approvals, and for rejections\nfrom before these codes."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reason": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The reviewer's own words. The person doesn't see them."
           }
         }
       },
@@ -2846,6 +2915,46 @@
           }
         },
         "additionalProperties": false
+      },
+      "Triage": {
+        "type": "object",
+        "required": [
+          "band",
+          "reasons"
+        ],
+        "properties": {
+          "band": {
+            "$ref": "#/components/schemas/TriageBand"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TriageReason"
+            },
+            "description": "Everything that puts the case in this band. Empty for `other`."
+          }
+        }
+      },
+      "TriageBand": {
+        "type": "string",
+        "description": "How urgent a waiting case is, most urgent first. Worked out when the queue is loaded,\nfrom the person's own answers and how long they have waited; never stored.",
+        "enum": [
+          "possible_minor",
+          "active_threat",
+          "already_shared",
+          "other"
+        ]
+      },
+      "TriageReason": {
+        "type": "string",
+        "description": "What put a case in its band.",
+        "enum": [
+          "under_18",
+          "age_not_sure",
+          "active_threat",
+          "waiting_over_48_hours",
+          "already_shared"
+        ]
       },
       "UploadCheck": {
         "type": "object",

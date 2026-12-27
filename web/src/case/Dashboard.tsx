@@ -9,10 +9,11 @@ import {
   type CaseView,
 } from "../lib/api";
 import { panelId, tabId, Tabs, type TabDef } from "../components/Tabs";
-import { canSubmit, canWithdraw, describeStatus, formatCountdown } from "../lib/caseInfo";
+import { canSubmit, canWithdraw, describeStatus, formatCountdown, rejectionText } from "../lib/caseInfo";
 import { errorText, useCaseSession, useSecondsLeft, type Session } from "./CaseSession";
 import { ComplaintSection } from "./ComplaintSection";
 import { DossierPanel } from "./DossierPanel";
+import { Under18Referral } from "./SafetyQuestions";
 import { useComplaint } from "./useComplaint";
 
 type Busy = null | "refresh" | "submit" | "withdraw" | "rotate";
@@ -185,7 +186,7 @@ export function Dashboard({ session }: { session: Session }) {
           <i className={status.tone} aria-hidden="true" />
           {status.label}
         </h2>
-        <p className="panel-intro">{status.detail}</p>
+        <p className="panel-intro">{rejectionText(details.rejection_code) ?? status.detail}</p>
         <dl className="facts case-facts">
           <Fact term="Fingerprints">{details.hash_count}</Fact>
           <Fact term="Opened">
@@ -200,6 +201,8 @@ export function Dashboard({ session }: { session: Session }) {
         </dl>
         {message}
       </div>
+
+      {details.rejection_code === "possible_minor" && <Under18Referral />}
 
       <div className="case-tabs">
         <Tabs base={TAB_BASE} label="Your case" tabs={TABS} active={tab} onChange={setTab} />
