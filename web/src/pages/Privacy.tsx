@@ -149,14 +149,48 @@ export default function Privacy() {
             </p>
 
             <h2>How long we keep it</h2>
+            <p>We delete what we no longer need:</p>
+            <ul>
+              <li>
+                <strong>Cases opened but never sent for review:</strong> the whole case is deleted 30 days after it was
+                opened.
+              </li>
+              <li>
+                <strong>Withdrawn or rejected cases:</strong> the incident details, takedown tracker and fingerprints are
+                deleted 30 days after the case ended. A tracker you change after that date is kept for 30 days from your
+                last change.
+              </li>
+              <li>
+                <strong>Cases waiting for review, and approved cases:</strong> kept until you withdraw them or a reviewer
+                rejects them. An approved case needs its fingerprints so that platforms can keep blocking the images.
+              </li>
+            </ul>
+            <p>
+              This automatic deletion was added on 27 December 2026. We check its first run by hand before we switch it on,
+              so until then some data may stay longer than 30 days.
+            </p>
+            <p>
+              <strong>You don't have to wait.</strong> Sign in to your case and choose{" "}
+              <strong>Delete my details now</strong>. Your saved incident details and takedown tracker are removed from our
+              database straight away, whatever the status of your case, and can't be brought back. Your case and its
+              fingerprints stay; to stop platforms from blocking the images, withdraw the case as well.
+            </p>
+            <p>
+              After either deletion we keep the rest of the case record: the case number, dates, status, the answers you
+              confirmed, the hash of your PIN and any reviewer's decision and note. Only a case that was never sent for
+              review is removed completely. If a message to a platform could not be delivered at all, a copy of it with the
+              fingerprint stays in an internal list of failures until we clear that list.
+            </p>
             <p>
               Sandbox cases created through the demo on this site expire automatically (the public demo is set to 24
-              hours), and the platform is told to stop blocking them. You can also withdraw a case at any time with its
-              case ID and secret key. Cases you file yourself don't expire on their own; you can withdraw one with its
-              case number and recovery PIN. A withdrawn or expired case stops matching straight away; its record, including
-              the fingerprint, stays in the database marked as withdrawn or expired, because there is no automatic
-              purge yet. Incident details and takedown tracker entries you saved also stay, encrypted. You can remove tracker entries yourself at any time. Audit log entries are kept because they are evidence that the system behaved correctly; they
-              contain no fingerprints and no personal details.
+              hours), and the platform is told to stop blocking them. You can also withdraw one yourself with its case ID
+              and secret key; its fingerprint is then deleted after 30 days. The fingerprint of an expired sandbox case
+              stays in the database, marked as expired and no longer matched.
+            </p>
+            <p>
+              Audit log entries are always kept, because they are evidence that the system behaved correctly. They contain
+              no fingerprints and nothing you wrote. When details are deleted, the log records that it happened, not what
+              they said.
             </p>
 
             <h2>Who we share it with</h2>

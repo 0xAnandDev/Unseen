@@ -51,6 +51,7 @@ services:
       COMPLAINT_ENC_KEY: ${COMPLAINT_ENC_KEY:?set COMPLAINT_ENC_KEY in .env (64 hex characters)}
       REVIEWER_API_KEY: ${REVIEWER_API_KEY:?set REVIEWER_API_KEY in .env (64 hex characters)}
       JWT_REVIEWER_KEY: ${JWT_REVIEWER_KEY:?set JWT_REVIEWER_KEY in .env (64 hex characters)}
+      RETENTION_PURGE_ENABLED: ${RETENTION_PURGE_ENABLED:-false}   # the daily 30-day deletion
     ports:
       - "8080:8080"
     depends_on:

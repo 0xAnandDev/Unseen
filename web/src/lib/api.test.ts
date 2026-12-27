@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   decideCase,
+  deleteMyDetails,
   getMyCase,
   getMyComplaint,
   getMyDossier,
@@ -64,11 +65,13 @@ describe("case endpoints", () => {
     await submitMyCase("tok");
     await withdrawMyCase("tok");
     await rotateMyPin("tok");
+    await deleteMyDetails("tok");
     expect(mock.mock.calls.map(([url, init]) => `${init.method} ${url}`)).toEqual([
       "GET /api/cases/me",
       "POST /api/cases/me/submit",
       "POST /api/cases/me/withdraw",
       "POST /api/cases/me/pin",
+      "DELETE /api/cases/me/details",
     ]);
     for (const [, init] of mock.mock.calls) {
       expect(init.headers).toEqual({ authorization: "Bearer tok" });

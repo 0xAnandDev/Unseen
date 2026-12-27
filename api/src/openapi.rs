@@ -30,7 +30,8 @@ use uuid::Uuid;
 use crate::error::{ErrorBody, ErrorCode};
 use crate::limits::Tier;
 use crate::{
-    MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, reports, review, reviewer, routes,
+    MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, reports, retention, review, reviewer,
+    routes,
 };
 
 #[derive(OpenApi)]
@@ -41,7 +42,7 @@ use crate::{
 Every error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\n\
 Real cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at \
 `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. \
-The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. `/api/cases/me/reports` keeps the takedown notices the person sent themselves, also encrypted. \
+The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. `/api/cases/me/reports` keeps the takedown notices the person sent themselves, also encrypted. `DELETE /api/cases/me/details` deletes both at once. \
 After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\n\
 Reviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval \
 sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n\
@@ -70,6 +71,7 @@ Demo only: not connected to real platforms.",
         dossier::my_dossier,
         reports::save_reports,
         reports::my_reports,
+        retention::delete_my_details,
         reviewer::reviewer_session,
         review::list_cases,
         review::get_case,
@@ -330,6 +332,7 @@ mod tests {
             ("get", "/api/cases/me/dossier"),
             ("put", "/api/cases/me/reports"),
             ("get", "/api/cases/me/reports"),
+            ("delete", "/api/cases/me/details"),
             ("post", "/api/auth/reviewer-session"),
             ("get", "/api/review/cases"),
             ("get", "/api/review/cases/{case_number}"),
@@ -388,6 +391,7 @@ mod tests {
             ("get", "/api/cases/me/dossier", "case:read"),
             ("put", "/api/cases/me/reports", "case:write"),
             ("get", "/api/cases/me/reports", "case:read"),
+            ("delete", "/api/cases/me/details", "case:write"),
         ] {
             let op = &doc["paths"][path][method];
             assert_eq!(

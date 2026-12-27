@@ -21,6 +21,7 @@ REDIS_URL=${{Redis.REDIS_URL}}
 PORT=8080
 TRUST_PROXY=true
 CASE_TTL_HOURS=24
+RETENTION_PURGE_ENABLED=false
 ALLOWED_ORIGINS=https://<your-project>.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
@@ -30,6 +31,8 @@ COMPLAINT_ENC_KEY=<a fifth 64 random hex characters>
 REVIEWER_API_KEY=<a sixth 64 random hex characters>
 JWT_REVIEWER_KEY=<a seventh 64 random hex characters>
 ```
+
+`RETENTION_PURGE_ENABLED=true` makes the API delete, once a day and for good, what the 30-day schedule says. Leave it `false` until the first run was checked by hand: see "Automatic deletion" in [DEPLOY.md](DEPLOY.md).
 
 ## Railway service "worker" (start command: unseen-worker)
 

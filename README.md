@@ -81,7 +81,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
 | [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images on the device; say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
-| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser, track the deadlines of notices already sent |
+| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details and delete them again at any time, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser, track the deadlines of notices already sent |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue by priority or oldest first, approve or reject with a reason |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
 | [`/docs`](https://unseen-1bm.pages.dev/docs) | Developers | Interactive API reference built from the live OpenAPI document |
@@ -160,9 +160,9 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (109 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (187 tests)
-cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker (127 tests)
+cargo test                       # unit tests + tests that need no database (117 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (216 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker, deleting saved details (131 tests)
 ```
 
 <details>
@@ -176,6 +176,7 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 | `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes. Complaints: AES-256-GCM round trip, fresh nonces, another case / key / version or any changed byte refused, field checks name the field but never quote it. Takedown reports: a context of their own, so neither opens as the other, at most 20, field checks. NCRP narrative: only allowed characters come out, Indian scripts stay intact, filled up with case facts or cut to fit 200 to 1500 characters |
 | `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; under 18 or "not sure" is refused and its hash not kept, by the API and by the database; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT`. Takedown reports round-trip and are replaced as a whole, no table holds any of them in readable form, one case never sees another's and a complaint can't be swapped with a report list (even in the database), they can still change after the case is rejected, withdrawn or expired, scopes |
 | `api` `tests/review.rs` (needs Postgres + Redis) | Milestone 5: reviewer sign-in, its rate limit and its audit row; `/api/review/…` refuses victim sessions, other keys, audiences and expired tokens (`401`) and a read-only token on decisions (`403`), `/api/cases/me/…` refuses reviewer sessions; paging neither skips nor repeats a case and shows no hash, PIN or complaint text; the case view leaves out suspect, place and delay reason and is logged; approving queues `hash.added` for every hash and withdrawing afterwards `hash.removed`; rejecting needs a code or a reason and queues nothing; the queue is in band order with the reasons, the 48-hour rule and `sort=oldest`, and paging holds still while cases arrive, age and are decided; a possible minor can't be approved; the person sees the rejection code and never the note; two reviewers at once, the second gets `409`; with Redis down an approval changes nothing; the public upload check never reveals a real case |
+| `api` `tests/retention.rs` (needs Postgres + Redis; a database per test) | Each 30-day rule, five minutes before and after; approved and waiting cases kept however old; a dry run counts the same and changes no row; a second run and two at once; a case in use is skipped; a tracker changed later; the audit chain after every test. `DELETE /api/cases/me/details` in every status, twice, with the wrong scope, and never another case's |
 | `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
 Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
@@ -231,6 +232,7 @@ The [live API docs](https://unseen-1bm.pages.dev/docs) are the best place to bro
 | `GET` | `/api/cases/me/dossier` | The whole case as one document for filing; `?format=ncrp-in` adds the fields for cybercrime.gov.in. Needs `case:read` |
 | `PUT` | `/api/cases/me/reports` | Replaces the case's list of takedown reports (up to 20), encrypted, whatever the case's status. Needs `case:write` |
 | `GET` | `/api/cases/me/reports` | The saved list, decrypted; empty if there is none. Needs `case:read` |
+| `DELETE` | `/api/cases/me/details` | Deletes the saved complaint and takedown reports for good, whatever the case's status; the case stays. Needs `case:write` |
 | `POST` | `/api/auth/reviewer-session` | Signs a reviewer in `{ "reviewer_id": "...", "reviewer_key": "..." }`, returns a 15-minute reviewer session |
 | `GET` | `/api/review/cases` | Cases waiting for review, most urgent first; `?sort=`, `?status=`, `?limit=`, `?cursor=`. Needs `review:read` |
 | `GET` | `/api/review/cases/{case_number}` | One case with its hashes, attestation, complaint summary and decision. Needs `review:read` |
@@ -253,7 +255,7 @@ The attestation (version `2027-01-v1`):
 
 `is_depicted_or_authorized`, `content_is_intimate` and `good_faith` must be `true` (otherwise `422`). `is_over_18_when_taken` must also be `true`: when someone shown was, or may have been, under 18, the answer is `422` with a pointer to [Take It Down](https://takeitdown.ncmec.org), and nothing is stored. `shared_without_consent: false` means threatened but not yet shared. `active_threat` (required) says whether someone is making threats right now; it is stored unencrypted, next to the other answers, so that urgent cases can be found without decrypting anything. The older `2026-12-v1` wording, which allowed `null` for age, is refused with `422`; cases opened with it still work. Case numbers look like `UNS-7K4Q-9M2X-ZP3D` and PINs like `8F3K-Q2MZ-7TND-W1XA` (Crockford base32, 80 random bits); typing them in lowercase or without dashes works. Only an Argon2id hash of the PIN is stored. At sign-in a wrong PIN and an unknown case number get the same `401`.
 
-Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such, instead of being deleted.
+Hashes are compared by **Hamming distance** (how many of the 256 bits differ). Up to 31 counts as the same image by default. Only a SHA-256 of the sandbox secret key is stored. Withdrawn and expired cases are kept, marked as such; the fingerprints of withdrawn ones are deleted after 30 days (see "Deletion" below).
 
 **Errors** always look like `{ "error": "wrong case number or recovery PIN", "code": "unauthorized" }`. `error` is a sentence that is fine to show; `code` is a fixed word for programs (`bad_request`, `invalid_json`, `invalid_body`, `invalid_path`, `unsupported_media_type`, `payload_too_large`, `unauthorized`, `invalid_token`, `insufficient_scope`, `not_found`, `conflict`, `unprocessable`, `rate_limited`, `case_locked`, `internal`, `unavailable`, `queue_unavailable`). More codes may be added. Request bodies are capped at **32 KiB** (`413 payload_too_large`).
 
@@ -329,7 +331,7 @@ The person can write down what happened, in fields that follow the incident form
 
 - `category` is `ncii_intimate_image`, `sextortion`, `impersonation` or `harassment`. Required: `category`, `incident_at`, `narrative`, `anonymous`, and `location` unless `anonymous` is `true`. Unknown fields are refused (`422`), so a typo can't lose data.
 - **Encrypted at rest.** The whole complaint is encrypted with AES-256-GCM (`COMPLAINT_ENC_KEY`, a new random nonce on every save) before it reaches PostgreSQL. The case ID is authenticated with it, so a ciphertext copied into another case's row doesn't decrypt. Logs and the audit log record that a complaint was saved or exported, never what it says.
-- It can be replaced until the case is final (`409` after that), and read at any time. It is deleted only together with the case row; withdrawing keeps it.
+- It can be replaced until the case is final (`409` after that), and read at any time. The person can delete it at any time, and the 30-day deletion removes it after the case has ended (see "Deletion").
 - `GET /api/cases/me/dossier` returns case number and dates, PDQ hashes, the attestation and the complaint (`unseen.dossier/v1`). `file_sha256` is always `null`: the image never leaves the person's device, so the server has no file hash.
 - `?format=ncrp-in` adds the incident date and time in Indian time and `ncrp_safe_narrative`, made for the portal's description field (200 to 1500 characters, no special characters): only letters and digits of any script, spaces, full stops and commas are kept. If the person's own text is too short, sentences with facts already saved in the case (date, category, platforms, case number) are added after it. `ncrp.narrative_check` says how much is the person's own text, whether facts were added or the end was cut, and whether the minimum is met.
 
@@ -360,6 +362,31 @@ People can log the notices they sent to platforms themselves. Unseen doesn't sen
 - **Encrypted at rest** as one document per case, with `COMPLAINT_ENC_KEY` and the context `unseen/case-reports`. Not even the number of reports is in a column, and a ciphertext moved from another case or from the complaint table doesn't decrypt.
 - It can be changed whatever the case's status is: a notice still counts after a reviewer rejected the case. Reviewers never see it, and it isn't in the dossier.
 - The website works out the deadlines: 2 hours (India), 48 hours (US, UK), 24 hours from eSafety's notice (Australia), days waiting for the rest. They are estimates from the times the person entered.
+
+</details>
+
+<details>
+<summary><b>Deletion: the 30-day schedule and "Delete my details now"</b></summary>
+
+| What | Deleted |
+|---|---|
+| Real cases opened but never submitted | the whole case, 30 days after it was opened |
+| Withdrawn and rejected cases | complaint, takedown tracker and fingerprints, 30 days after the case ended. The case row stays |
+| Cases waiting for review, approved cases, expired sandbox cases | nothing |
+| Audit log | nothing, ever |
+
+A tracker changed after its case ended is kept for 30 days from that change, because a notice still counts after a rejection.
+
+```powershell
+cargo run -p unseen-api -- purge --dry-run   # only reports, in a read-only transaction
+cargo run -p unseen-api -- purge --execute   # deletes for good
+```
+
+- In the Docker image the command is `unseen-api purge --dry-run`. It needs only `DATABASE_URL`. `purge` without one of the two flags is refused.
+- **Off by default.** The API runs the job by itself once a day only with `RETENTION_PURGE_ENABLED=true`. For the first run in production, follow [docs/DEPLOY.md](docs/DEPLOY.md#6-automatic-deletion-off-until-you-switch-it-on).
+- **Safe to repeat.** Each case is one transaction together with its audit row (`case.purged` or `case.details_purged`, with the rule and nothing about the content). A second run finds nothing and writes nothing, and two runs at once don't do anything twice.
+- **The audit chain stays valid**, because no audit row is changed or removed. `audit_logs` has no foreign key to `cases`, so it outlives them.
+- `DELETE /api/cases/me/details` is the person's own button. It removes the complaint and the tracker at once, in any status, and answers `{ "deleted": true, "details_deleted_at": "..." }` (`false` if there was nothing). The audit log gets `case.details_deleted` with empty details. An open case can save new details afterwards.
 
 </details>
 
@@ -416,6 +443,7 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 | `ALLOWED_ORIGINS` | API | Websites allowed to call the API from a browser (CORS). Empty = none |
 | `TRUST_PROXY` | API | `true` behind a hosting proxy, so rate limits use the visitor's real IP |
 | `CASE_TTL_HOURS` | API | Expires and unblocks sandbox (demo) cases after this many hours (24 on the public demo) |
+| `RETENTION_PURGE_ENABLED` | API | `true` = delete what the 30-day schedule says once a day, for good. Off otherwise |
 | `AUDIT_IP_KEY` | API | Key for the audit log's HMAC of visitors' IPs. Empty = no IP information recorded |
 | `JWT_CASE_KEY` | API | **Required.** 64 random hex characters (32 bytes) that sign case session tokens. The API refuses to start without a valid one. Changing it ends every open session |
 | `COMPLAINT_ENC_KEY` | API | **Required.** 64 random hex characters (32 bytes) that encrypt complaints and takedown reports in the database; must differ from `JWT_CASE_KEY`. The API refuses to start without a valid one. If it is lost or changed, whatever was saved before can't be read |
@@ -435,6 +463,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - A job is removed from Redis when the worker starts sending it. If the worker process is killed mid-request, that one job is lost. A production version would use a "processing" list (`BLMOVE`) or Redis Streams with acknowledgements.
 - If Redis accepts the job but the database commit then fails, the platform receives a webhook for a case that doesn't exist. The transactional outbox pattern would close that gap.
 - The worker sends webhooks to one platform (`PLATFORM_WEBHOOK_URL`).
+- Jobs on the dead-letter list keep their fingerprint until someone clears the list. The 30-day deletion only cleans PostgreSQL.
 - The mock platform keeps its blocklist in memory and reloads it from the API on start. That list holds only sandbox cases, so approved intake cases are missing from it after a restart. Webhook history (`seen` idempotency keys) is not reloaded.
 
 <details>
@@ -454,6 +483,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 3, milestone 3: the review queue by priority, no approval for a possible minor, and rejection reasons the person can see
 - [x] Phase 3, milestone 4: takedown notices written in the browser, and a reporting checklist per platform
 - [x] Phase 3, milestone 5: an encrypted tracker for sent notices, with each law's deadline and next step
+- [x] Phase 3, milestone 6: 30-day deletion with a dry run (off until switched on), and "Delete my details now"
 
 </details>
 
