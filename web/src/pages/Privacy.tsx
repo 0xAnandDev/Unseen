@@ -69,7 +69,7 @@ export default function Privacy() {
             <p>
               On your case page you can write a takedown notice to a platform. The name, email, signature and anything
               else you type into it stay in that browser tab. They are never sent to us and are gone when you sign out,
-              reload or use Quick exit. You send the notice yourself, and then the platform has what is in it. The links
+              reload or use Quick exit. You send the notice yourself, and then the platform has what is in it. If you log it in your takedown tracker, only what you enter in the tracker is sent to us. The links
               to platforms and official sites open those sites, which have their own privacy policies.
             </p>
 
@@ -94,6 +94,12 @@ export default function Privacy() {
                 and what you wrote about what happened. It leaves out your location, your reason for any delay and what
                 you wrote about the person who did it. Every sign-in to your case, every dossier you prepare and every
                 time a reviewer opens your case is recorded in the audit log.
+              </li>
+              <li>
+                <strong>Your takedown tracker</strong>, only if you use it: the platforms you wrote to, under which law,
+                when, any reference number, and what came of it. The whole list is encrypted with AES-256-GCM before it is
+                stored, and never written to our logs. It is decrypted only when someone signs in to your case. Reviewers
+                don't see it, and platforms never get it. The audit log records that you saved it, not what it says.
               </li>
               <li>
                 <strong>A reviewer's decision</strong>, if you send your case for review: who decided, when, and if it
@@ -149,7 +155,7 @@ export default function Privacy() {
               case ID and secret key. Cases you file yourself don't expire on their own; you can withdraw one with its
               case number and recovery PIN. A withdrawn or expired case stops matching straight away; its record, including
               the fingerprint, stays in the database marked as withdrawn or expired, because there is no automatic
-              purge yet. Incident details you saved also stay, encrypted. Audit log entries are kept because they are evidence that the system behaved correctly; they
+              purge yet. Incident details and takedown tracker entries you saved also stay, encrypted. You can remove tracker entries yourself at any time. Audit log entries are kept because they are evidence that the system behaved correctly; they
               contain no fingerprints and no personal details.
             </p>
 

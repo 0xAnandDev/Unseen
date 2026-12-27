@@ -37,12 +37,15 @@ export function NoticePanel({
   onChange,
   saved,
   suspect,
+  onLog,
 }: {
   form: NoticeForm;
   onChange: (next: NoticeForm) => void;
   saved: SavedPlatform[];
   /** Only to keep these details out of the notice. */
   suspect: ComplaintSuspect | null;
+  /** Opens the tracker's form. It gets the platform and the law, and nothing about the person. */
+  onLog?: (sent: { platform: string; law: LawId }) => void;
 }) {
   // Mistakes are pointed out from the first try, and then as they are fixed.
   const [attempts, setAttempts] = useState(0);
@@ -93,7 +96,7 @@ export function NoticePanel({
       </p>
       <p className="note">
         What you type here stays in this tab. It is never sent to Unseen or saved, so signing out or reloading the page
-        clears it.
+        clears it. If you log a notice in the tracker, only what you enter there is saved.
       </p>
 
       <form ref={formRef} className="complaint" onSubmit={onSubmit} noValidate autoComplete="off">
@@ -275,6 +278,7 @@ export function NoticePanel({
           law={chosen.law}
           confirmed={form.confirmed}
           onConfirm={(confirmed) => onChange({ ...form, confirmed })}
+          onLog={onLog && (() => onLog({ platform: platform.trim(), law: chosen.law.id }))}
         />
       )}
     </div>
@@ -383,11 +387,13 @@ function Ready({
   law,
   confirmed,
   onConfirm,
+  onLog,
 }: {
   notice: Notice;
   law: Law;
   confirmed: boolean;
   onConfirm: (confirmed: boolean) => void;
+  onLog?: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const text = noticeText(notice);
@@ -442,9 +448,16 @@ function Ready({
       </p>
       <h4>What happens next</h4>
       <p>
-        Send it through the platform's report form, or to its legal or abuse contact. Write down when you sent it, because
-        the deadline starts when the platform receives it.
+        Send it through the platform's report form, or to its legal or abuse contact. Then log it, so you can see when its
+        time is up.
       </p>
+      {onLog && (
+        <div className="row">
+          <button type="button" className="btn" onClick={onLog} disabled={!confirmed}>
+            I sent it: add it to my tracker
+          </button>
+        </div>
+      )}
       <p>{law.next}</p>
       <ul className="route-list">
         {law.nextLinks.map((l) => (
