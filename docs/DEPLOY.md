@@ -91,7 +91,7 @@ JWT_REVIEWER_KEY=<a seventh secret, made the same way; required, the API won't s
 ```
 `ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
 
-> **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints in the database. If it is lost or changed, complaints saved before can't be read again, and a database backup doesn't help without it.
+> **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints and takedown trackers in the database. If it is lost or changed, those saved before can't be read again, and a database backup doesn't help without it.
 >
 > **Updating a running deployment:** add `COMPLAINT_ENC_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY` to the `api` service *before* deploying the version that needs them, or that version won't start. `JWT_CASE_KEY` and these three must be four different values.
 >

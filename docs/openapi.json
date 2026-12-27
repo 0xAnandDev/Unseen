@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unseen API",
-    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\nReviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. `/api/cases/me/reports` keeps the takedown notices the person sent themselves, also encrypted. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\nReviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -1082,6 +1082,155 @@
           {
             "case_session": [
               "case:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
+    "/api/cases/me/reports": {
+      "get": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "The signed-in case's takedown reports, decrypted. An empty list if none were saved.",
+        "operationId": "my_reports",
+        "responses": {
+          "200": {
+            "description": "The list",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedReports"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:read` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:read"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      },
+      "put": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Save the signed-in case's takedown reports, replacing the whole list. They are stored\nencrypted. Possible whatever the case's status is, also after it was rejected.",
+        "operationId": "save_reports",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TakedownReports"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved; the list as it is now",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedReports"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "description": "More than 20 reports, or a field is missing, unknown, too long or not valid; `error` names it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:write"
             ]
           }
         ],
@@ -2565,6 +2714,29 @@
           "other"
         ]
       },
+      "ReportLaw": {
+        "type": "string",
+        "description": "The law a notice was sent under. The website works out the deadline from it.",
+        "enum": [
+          "in",
+          "us",
+          "gb",
+          "eu",
+          "au",
+          "dmca",
+          "other"
+        ]
+      },
+      "ReportOutcome": {
+        "type": "string",
+        "description": "What came of a report, as the person says.",
+        "enum": [
+          "waiting",
+          "removed",
+          "refused",
+          "no_reply"
+        ]
+      },
       "ReviewCase": {
         "type": "object",
         "description": "Everything a reviewer sees of one case.",
@@ -2791,6 +2963,29 @@
           }
         }
       },
+      "SavedReports": {
+        "type": "object",
+        "description": "The saved list, decrypted.",
+        "required": [
+          "reports"
+        ],
+        "properties": {
+          "reports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakedownReport"
+            }
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the list was last saved; `null` if it never was."
+          }
+        }
+      },
       "SearchQuery": {
         "type": "object",
         "required": [
@@ -2912,6 +3107,69 @@
               "null"
             ],
             "maxLength": 500
+          }
+        },
+        "additionalProperties": false
+      },
+      "TakedownReport": {
+        "type": "object",
+        "description": "One notice the person sent.",
+        "required": [
+          "platform",
+          "law",
+          "sent_at",
+          "outcome"
+        ],
+        "properties": {
+          "platform": {
+            "type": "string",
+            "example": "Instagram",
+            "maxLength": 200
+          },
+          "law": {
+            "$ref": "#/components/schemas/ReportLaw"
+          },
+          "sent_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the person sent it. Not more than a day in the future."
+          },
+          "reference_number": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The platform's own reference for it.",
+            "maxLength": 200
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ReportOutcome"
+          },
+          "esafety_notice_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When eSafety sent its removal notice. Only for `law` = `au`, and not before `sent_at`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TakedownReports": {
+        "type": "object",
+        "description": "The whole list, replacing the saved one.",
+        "required": [
+          "reports"
+        ],
+        "properties": {
+          "reports": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TakedownReport"
+            },
+            "description": "Up to 20, in the person's own order.",
+            "maxItems": 20
           }
         },
         "additionalProperties": false

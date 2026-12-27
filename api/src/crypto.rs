@@ -1,9 +1,9 @@
-//! Encryption of complaints at rest, with AES-256-GCM and `COMPLAINT_ENC_KEY`.
+//! Encryption of complaints and takedown reports at rest, with AES-256-GCM and `COMPLAINT_ENC_KEY`.
 //!
-//! Every save uses a new random 96-bit nonce. The case ID and key version are passed as
-//! associated data: they aren't secret, but decryption fails if either is changed, so a
-//! ciphertext moved to another case's row is refused instead of being shown to the
-//! wrong person.
+//! Every save uses a new random 96-bit nonce. What the data is for, the case ID and the key
+//! version are passed as associated data: they aren't secret, but decryption fails if any is
+//! changed, so a ciphertext moved to another case's row or to the other table is refused
+//! instead of being shown to the wrong person or in the wrong place.
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -16,8 +16,24 @@ use uuid::Uuid;
 /// Rotating keys later means adding a version here, and re-encrypting older rows.
 pub const KEY_VERSION: i16 = 1;
 
-/// Keeps this use of the key apart from any other the key may get later.
-const CONTEXT: &[u8] = b"unseen/case-complaint";
+/// What is encrypted. Each has a context of its own, which keeps the uses of the key apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// `case_complaints`
+    Complaint,
+    /// `case_reports`
+    Reports,
+}
+
+impl Purpose {
+    /// Never change one: everything saved with it would stop decrypting.
+    fn context(self) -> &'static [u8] {
+        match self {
+            Purpose::Complaint => b"unseen/case-complaint",
+            Purpose::Reports => b"unseen/case-reports",
+        }
+    }
+}
 
 /// Parse a 32-byte key from 64 hex characters (any case). Anything else is refused, so a
 /// short or mistyped key can't silently weaken what it protects. `name` is for the message.
@@ -54,11 +70,11 @@ pub fn check_distinct(secrets: &[(&str, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The key that encrypts complaints (`COMPLAINT_ENC_KEY`, 64 hex characters).
+/// The key that encrypts complaints and takedown reports (`COMPLAINT_ENC_KEY`, 64 hex characters).
 #[derive(Clone)]
 pub struct ComplaintKey(Aes256Gcm);
 
-/// An encrypted complaint, as stored in `case_complaints`.
+/// Something encrypted, as stored in `case_complaints` and `case_reports`.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Sealed {
     /// Ends with the 16-byte authentication tag.
@@ -70,11 +86,11 @@ pub struct Sealed {
 /// Why something couldn't be encrypted or decrypted. Never says anything about the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CryptoError {
-    #[error("the complaint was encrypted with key version {0}, which this server doesn't have")]
+    #[error("the data was encrypted with key version {0}, which this server doesn't have")]
     UnknownKeyVersion(i16),
-    #[error("the stored complaint doesn't decrypt: wrong COMPLAINT_ENC_KEY, or changed data")]
+    #[error("the stored data doesn't decrypt: wrong COMPLAINT_ENC_KEY, or changed data")]
     Decrypt,
-    #[error("the complaint could not be encrypted")]
+    #[error("the data could not be encrypted")]
     Encrypt,
 }
 
@@ -108,7 +124,12 @@ impl ComplaintKey {
     }
 
     /// Encrypt `plaintext` for one case.
-    pub fn seal(&self, case_id: Uuid, plaintext: &[u8]) -> Result<Sealed, CryptoError> {
+    pub fn seal(
+        &self,
+        purpose: Purpose,
+        case_id: Uuid,
+        plaintext: &[u8],
+    ) -> Result<Sealed, CryptoError> {
         let mut nonce = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce);
         let ciphertext = self
@@ -117,7 +138,7 @@ impl ComplaintKey {
                 &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
-                    aad: &associated_data(case_id, KEY_VERSION),
+                    aad: &associated_data(purpose, case_id, KEY_VERSION),
                 },
             )
             .map_err(|_| CryptoError::Encrypt)?;
@@ -128,8 +149,13 @@ impl ComplaintKey {
         })
     }
 
-    /// Decrypt what [`seal`](Self::seal) made for the same case.
-    pub fn open(&self, case_id: Uuid, sealed: &Sealed) -> Result<Vec<u8>, CryptoError> {
+    /// Decrypt what [`seal`](Self::seal) made for the same purpose and case.
+    pub fn open(
+        &self,
+        purpose: Purpose,
+        case_id: Uuid,
+        sealed: &Sealed,
+    ) -> Result<Vec<u8>, CryptoError> {
         if sealed.key_version != KEY_VERSION {
             return Err(CryptoError::UnknownKeyVersion(sealed.key_version));
         }
@@ -143,7 +169,7 @@ impl ComplaintKey {
                 &Nonce::from(nonce),
                 Payload {
                     msg: &sealed.ciphertext,
-                    aad: &associated_data(case_id, sealed.key_version),
+                    aad: &associated_data(purpose, case_id, sealed.key_version),
                 },
             )
             .map_err(|_| CryptoError::Decrypt)
@@ -156,10 +182,11 @@ impl std::fmt::Debug for ComplaintKey {
     }
 }
 
-/// Fixed-length parts after a constant, so two different inputs never look the same.
-fn associated_data(case_id: Uuid, key_version: i16) -> Vec<u8> {
+/// Fixed-length parts after one of a few constants of different lengths, so two different
+/// inputs never look the same.
+fn associated_data(purpose: Purpose, case_id: Uuid, key_version: i16) -> Vec<u8> {
     [
-        CONTEXT,
+        purpose.context(),
         case_id.as_bytes().as_slice(),
         &key_version.to_be_bytes(),
     ]
@@ -176,7 +203,7 @@ mod tests {
     fn what_is_sealed_opens_again_and_is_unreadable_meanwhile() {
         let key = ComplaintKey::generate();
         let case = Uuid::new_v4();
-        let sealed = key.seal(case, TEXT.as_bytes()).unwrap();
+        let sealed = key.seal(Purpose::Complaint, case, TEXT.as_bytes()).unwrap();
         assert_eq!(sealed.nonce.len(), 12);
         assert_eq!(sealed.ciphertext.len(), TEXT.len() + 16);
         assert_eq!(sealed.key_version, 1);
@@ -186,15 +213,18 @@ mod tests {
                 .windows(8)
                 .any(|w| w == &TEXT.as_bytes()[..8])
         );
-        assert_eq!(key.open(case, &sealed).unwrap(), TEXT.as_bytes());
+        assert_eq!(
+            key.open(Purpose::Complaint, case, &sealed).unwrap(),
+            TEXT.as_bytes()
+        );
     }
 
     #[test]
     fn the_same_text_never_looks_the_same_twice() {
         let key = ComplaintKey::generate();
         let case = Uuid::new_v4();
-        let a = key.seal(case, b"same").unwrap();
-        let b = key.seal(case, b"same").unwrap();
+        let a = key.seal(Purpose::Complaint, case, b"same").unwrap();
+        let b = key.seal(Purpose::Complaint, case, b"same").unwrap();
         assert_ne!(a.nonce, b.nonce);
         assert_ne!(a.ciphertext, b.ciphertext);
     }
@@ -203,31 +233,62 @@ mod tests {
     fn another_case_key_or_version_or_a_changed_byte_is_refused() {
         let key = ComplaintKey::generate();
         let case = Uuid::new_v4();
-        let sealed = key.seal(case, b"private").unwrap();
+        let sealed = key.seal(Purpose::Complaint, case, b"private").unwrap();
         assert_eq!(
-            key.open(Uuid::new_v4(), &sealed),
+            key.open(Purpose::Complaint, Uuid::new_v4(), &sealed),
             Err(CryptoError::Decrypt),
             "copied into another case"
         );
         assert_eq!(
-            ComplaintKey::generate().open(case, &sealed),
+            ComplaintKey::generate().open(Purpose::Complaint, case, &sealed),
             Err(CryptoError::Decrypt)
         );
         for i in 0..sealed.ciphertext.len() {
             let mut changed = sealed.clone();
             changed.ciphertext[i] ^= 1;
-            assert_eq!(key.open(case, &changed), Err(CryptoError::Decrypt));
+            assert_eq!(
+                key.open(Purpose::Complaint, case, &changed),
+                Err(CryptoError::Decrypt)
+            );
         }
         let mut changed = sealed.clone();
         changed.nonce[0] ^= 1;
-        assert_eq!(key.open(case, &changed), Err(CryptoError::Decrypt));
+        assert_eq!(
+            key.open(Purpose::Complaint, case, &changed),
+            Err(CryptoError::Decrypt)
+        );
         changed.nonce.pop();
-        assert_eq!(key.open(case, &changed), Err(CryptoError::Decrypt));
+        assert_eq!(
+            key.open(Purpose::Complaint, case, &changed),
+            Err(CryptoError::Decrypt)
+        );
         let mut changed = sealed;
         changed.key_version = 2;
         assert_eq!(
-            key.open(case, &changed),
+            key.open(Purpose::Complaint, case, &changed),
             Err(CryptoError::UnknownKeyVersion(2))
+        );
+    }
+
+    #[test]
+    fn complaints_and_reports_cannot_stand_in_for_each_other() {
+        let key = ComplaintKey::generate();
+        let case = Uuid::new_v4();
+        for (from, to) in [
+            (Purpose::Complaint, Purpose::Reports),
+            (Purpose::Reports, Purpose::Complaint),
+        ] {
+            let sealed = key.seal(from, case, b"private").unwrap();
+            assert_eq!(key.open(from, case, &sealed).unwrap(), b"private");
+            assert_eq!(key.open(to, case, &sealed), Err(CryptoError::Decrypt));
+        }
+    }
+
+    #[test]
+    fn complaints_saved_before_the_tracker_still_open() {
+        assert_eq!(
+            associated_data(Purpose::Complaint, Uuid::nil(), 1),
+            [b"unseen/case-complaint".as_slice(), &[0; 16], &[0, 1]].concat()
         );
     }
 
