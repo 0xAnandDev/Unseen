@@ -6,12 +6,18 @@ use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
-    expire_cases_before,
+    expire_cases_before, retention,
 };
 use unseen_common::queue::Queue;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = retention::Command::parse(&args).unwrap_or_else(|usage| {
+        eprintln!("{usage}");
+        std::process::exit(2);
+    });
+
     // Read settings from a .env file if there is one (handy in development).
     dotenvy::dotenv().ok();
 
@@ -25,6 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set (see .env.example)");
+    if command != retention::Command::Serve {
+        return purge(&database_url, command).await;
+    }
     let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL must be set (see .env.example)");
     // Checked before connecting to anything, so a missing key fails fast.
     let auth = AuthSettings::from_env()?;
@@ -82,6 +91,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Off unless switched on, because what it deletes can't be brought back.
+    if retention::automatic(std::env::var("RETENTION_PURGE_ENABLED").ok().as_deref()) {
+        tracing::info!("retention: the 30-day deletion runs once a day");
+        retention::spawn_daily(state.pool.clone());
+    } else {
+        tracing::info!("retention: the 30-day deletion is off (RETENTION_PURGE_ENABLED)");
+    }
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!("Unseen API listening on http://localhost:{port}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -91,5 +108,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         app(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
+    Ok(())
+}
+
+/// `unseen-api purge`: run the 30-day deletion once and say what it did. Needs only the
+/// database, whose tables the API must have updated already.
+async fn purge(
+    database_url: &str,
+    command: retention::Command,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url)
+        .await?;
+    let now = chrono::Utc::now();
+    if command == retention::Command::DryRun {
+        let report = retention::dry_run(&pool, now).await?;
+        println!("DRY RUN: nothing was deleted. This is what would be:\n{report}");
+    } else {
+        let report = retention::purge(&pool, now).await?;
+        println!("Deleted for good:\n{report}");
+    }
     Ok(())
 }

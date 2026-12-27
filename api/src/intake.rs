@@ -97,7 +97,8 @@ pub struct CaseDetails {
     pub status: CaseStatus,
     pub status_changed_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
-    /// How many fingerprints the case holds.
+    /// How many fingerprints the case holds. 0 once they were deleted, 30 days after it was
+    /// withdrawn or rejected.
     pub hash_count: i64,
     /// The attestation wording they agreed to.
     #[schema(example = "2027-01-v1")]
@@ -108,6 +109,9 @@ pub struct CaseDetails {
     /// Why a reviewer rejected the case: `null` if it isn't rejected, or was before these
     /// codes. The reviewer's own words are never sent here.
     pub rejection_code: Option<RejectionCode>,
+    /// When a saved complaint or takedown tracker was last deleted, by the person or by the
+    /// 30-day deletion; `null` if never.
+    pub details_deleted_at: Option<DateTime<Utc>>,
     /// When the current session ends.
     #[sqlx(skip)]
     pub session_expires_at: DateTime<Utc>,
@@ -296,7 +300,7 @@ pub async fn my_case(
         r#"
         SELECT c.id AS case_id, c.case_number, c.status, c.status_changed_at, c.created_at,
                (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hash_count,
-               a.attestation_version, a.attested_at, c.pin_rotated_at, c.rejection_code
+               a.attestation_version, a.attested_at, c.pin_rotated_at, c.rejection_code, c.details_deleted_at
         FROM cases c
         LEFT JOIN case_attestations a ON a.case_id = c.id
         WHERE c.id = $1

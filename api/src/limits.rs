@@ -307,6 +307,7 @@ mod tests {
             (Method::POST, "/api/cases/me/pin", CaseAccess),
             (Method::PUT, "/api/cases/me/complaint", CaseAccess),
             (Method::PUT, "/api/cases/me/reports", CaseAccess),
+            (Method::DELETE, "/api/cases/me/details", CaseAccess),
             (Method::GET, "/api/cases/me/dossier", CaseAccess),
             (Method::POST, "/api/hashes", Standard),
             (Method::POST, "/api/hashes/search", Standard),

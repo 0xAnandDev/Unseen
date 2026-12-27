@@ -18,6 +18,7 @@ pub mod limits;
 pub mod ncrp;
 pub mod openapi;
 pub mod reports;
+pub mod retention;
 pub mod review;
 pub mod reviewer;
 pub mod routes;
@@ -243,6 +244,7 @@ pub fn app(state: AppState) -> Router {
             "/cases/me/reports",
             get(reports::my_reports).put(reports::save_reports),
         )
+        .route("/cases/me/details", delete(retention::delete_my_details))
         .route("/cases/me/dossier", get(dossier::my_dossier))
         .route("/auth/reviewer-session", post(reviewer::reviewer_session))
         .route("/review/cases", get(review::list_cases))

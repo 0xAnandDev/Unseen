@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Unseen API",
-    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. `/api/cases/me/reports` keeps the takedown notices the person sent themselves, also encrypted. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\nReviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
+    "description": "Stores perceptual fingerprints of intimate images (never the images) so platforms can block re-uploads.\n\nEvery error answers `{ \"error\": \"...\", \"code\": \"...\" }`: `error` is for people, `code` for programs. New codes may be added.\n\nReal cases: open one with `POST /api/cases` (you get a case number and a recovery PIN, once), sign in with them at `POST /api/auth/case-session` (a 15-minute token), then use `/api/cases/me/...` with `Authorization: Bearer <token>`. The complaint saved there is stored encrypted, and `/api/cases/me/dossier` exports it for filing. `/api/cases/me/reports` keeps the takedown notices the person sent themselves, also encrypted. `DELETE /api/cases/me/details` deletes both at once. After 5 wrong PINs in a row a case is locked for 15 minutes (`429 case_locked`), doubling with each further lock up to 24 hours.\n\nReviewers sign in at `POST /api/auth/reviewer-session` and decide cases under `/api/review/...`. Only an approval sends a real case's fingerprints to platforms. Case and reviewer tokens are not interchangeable.\n\n`/api/*` is rate limited per IP address, in tiers (see `x-rate-limit-tier` on each operation). Every answer carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the bucket is full); a refused request gets `429` with `Retry-After` (seconds). Request bodies are capped at 32 KiB (`413`).\n\nDemo only: not connected to real platforms.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -1241,6 +1241,62 @@
         }
       }
     },
+    "/api/cases/me/details": {
+      "delete": {
+        "tags": [
+          "cases"
+        ],
+        "summary": "Delete the signed-in case's complaint and takedown tracker at once and for good. Possible\nwhatever the case's status is, and safe to repeat. The case, its status and its\nfingerprints stay: withdraw the case to stop platforms from blocking the images.",
+        "operationId": "delete_my_details",
+        "responses": {
+          "200": {
+            "description": "Nothing is saved any more",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid case session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `case:write` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "case_session": [
+              "case:write"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "case_access",
+          "replenish_every_ms": 6000
+        }
+      }
+    },
     "/api/auth/reviewer-session": {
       "post": {
         "tags": [
@@ -1841,7 +1897,7 @@
           "hash_count": {
             "type": "integer",
             "format": "int64",
-            "description": "How many fingerprints the case holds."
+            "description": "How many fingerprints the case holds. 0 once they were deleted, 30 days after it was\nwithdrawn or rejected."
           },
           "attestation_version": {
             "type": [
@@ -1876,6 +1932,14 @@
                 "type": "null"
               }
             ]
+          },
+          "details_deleted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a saved complaint or takedown tracker was last deleted, by the person or by the\n30-day deletion; `null` if never."
           },
           "session_expires_at": {
             "type": "string",
@@ -2223,6 +2287,27 @@
           }
         },
         "additionalProperties": false
+      },
+      "DeletedDetails": {
+        "type": "object",
+        "description": "What became of the saved details.",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "description": "`false` if there was nothing saved to delete."
+          },
+          "details_deleted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When saved details were last deleted, now or earlier; `null` if never."
+          }
+        }
       },
       "Deliveries": {
         "type": "object",
