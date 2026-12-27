@@ -274,7 +274,7 @@ interface ControlProps {
   spellCheck: false;
 }
 
-function Field({
+export function Field({
   label,
   hint,
   error,
@@ -317,7 +317,7 @@ function Field({
   );
 }
 
-function Text({
+export function Text({
   value,
   onChange,
   type = "text",
@@ -329,7 +329,7 @@ function Text({
   label: string;
   value: string;
   onChange: (value: string) => void;
-  type?: "text" | "url" | "tel" | "datetime-local";
+  type?: "text" | "email" | "url" | "tel" | "datetime-local";
   /** Set = several lines. */
   rows?: number;
   placeholder?: string;

@@ -12,6 +12,7 @@ import {
 } from "react";
 import { ApiError, type CaseSessionToken } from "../lib/api";
 import type { ComplaintForm } from "../lib/complaint";
+import type { NoticeForm } from "../lib/notices";
 import { useIntakeDraft, type IntakeDraft } from "./useIntakeDraft";
 
 export interface Session {
@@ -41,6 +42,12 @@ export interface ComplaintDraft {
   dirty: boolean;
 }
 
+/** A takedown notice being written. It holds a name and email, so it is only ever kept here. */
+export interface NoticeDraft {
+  caseId: string;
+  form: NoticeForm;
+}
+
 type Ended = "expired" | "refused" | null;
 
 interface CaseSessionValue {
@@ -60,6 +67,9 @@ interface CaseSessionValue {
    */
   complaintDraft: ComplaintDraft | null;
   setComplaintDraft: (draft: ComplaintDraft | null) => void;
+  /** In memory only and never sent. Outlives an expired session, like `complaintDraft`. */
+  noticeDraft: NoticeDraft | null;
+  setNoticeDraft: (draft: NoticeDraft | null) => void;
   /** What was given on /intake so far. */
   intake: IntakeDraft;
   /** For Quick exit: drops the session, PIN, drafts and picked images, and lets the tab close without a question. */
@@ -77,6 +87,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   const [ended, setEnded] = useState<Ended>(null);
   const [oneTimePin, setOneTimePin] = useState<OneTimePin | null>(null);
   const [complaintDraft, setComplaintDraft] = useState<ComplaintDraft | null>(null);
+  const [noticeDraft, setNoticeDraft] = useState<NoticeDraft | null>(null);
   const intake = useIntakeDraft();
   // The newest session, for calls that finish after it changed.
   const current = useRef<Session | null>(null);
@@ -95,6 +106,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(() => {
     replace(null, null);
     setComplaintDraft(null);
+    setNoticeDraft(null);
   }, [replace]);
 
   const withToken = useCallback(
@@ -146,6 +158,7 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
     replace(null, null);
     setOneTimePin(null);
     setComplaintDraft(null);
+    setNoticeDraft(null);
     resetIntake();
   }, [replace, resetIntake]);
 
@@ -160,10 +173,12 @@ export function CaseSessionProvider({ children }: { children: ReactNode }) {
       setOneTimePin,
       complaintDraft,
       setComplaintDraft,
+      noticeDraft,
+      setNoticeDraft,
       intake,
       forgetEverything,
     }),
-    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft, intake, forgetEverything],
+    [session, ended, start, signOut, withToken, oneTimePin, complaintDraft, noticeDraft, intake, forgetEverything],
   );
   return <CaseSessionContext.Provider value={value}>{children}</CaseSessionContext.Provider>;
 }

@@ -81,7 +81,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 |---|---|---|
 | [`/`](https://unseen-1bm.pages.dev/) | Everyone | What Unseen is and how it works |
 | [`/intake`](https://unseen-1bm.pages.dev/intake) | People filing a case | Five steps on one page: age, country and threat questions with the terms (under 18 stops there, with links to the right help); fingerprint 1 to 10 images on the device; say what happened, or skip it; check and confirm everything; save the case number and PIN, then send the case for review |
-| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF) |
+| [`/case`](https://unseen-1bm.pages.dev/case) | People with a case | Check the status, submit or withdraw, add incident details, export a filing dossier (JSON or PDF), find the right report form on each platform, write a takedown notice that never leaves the browser |
 | [`/review`](https://unseen-1bm.pages.dev/review) | Reviewers | Sign in, work through the queue by priority or oldest first, approve or reject with a reason |
 | [`/sandbox`](https://unseen-1bm.pages.dev/sandbox) | Developers | Developer and webhook pipeline demo. Test images only; cases expire after 24 hours |
 | [`/docs`](https://unseen-1bm.pages.dev/docs) | Developers | Interactive API reference built from the live OpenAPI document |
@@ -162,7 +162,7 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ```powershell
 cargo test                       # unit tests + tests that need no database (109 tests)
 cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (187 tests)
-cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit and the safety questions (83 tests)
+cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices (103 tests)
 ```
 
 <details>

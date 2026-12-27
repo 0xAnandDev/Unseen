@@ -20,7 +20,7 @@ export default function Privacy() {
             </h1>
             <p className="lede">
               This is a plain-English description of what Unseen does with data, written from what the code actually
-              does. Last updated 26 December 2026.
+              does. Last updated 27 December 2026.
             </p>
           </Reveal>
         </div>
@@ -64,6 +64,14 @@ export default function Privacy() {
               </li>
               <li>Your IP address in readable form</li>
             </ul>
+
+            <h2>What stays in your browser</h2>
+            <p>
+              On your case page you can write a takedown notice to a platform. The name, email, signature and anything
+              else you type into it stay in that browser tab. They are never sent to us and are gone when you sign out,
+              reload or use Quick exit. You send the notice yourself, and then the platform has what is in it. The links
+              to platforms and official sites open those sites, which have their own privacy policies.
+            </p>
 
             <h2>What we store, and why</h2>
             <ul>
