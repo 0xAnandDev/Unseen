@@ -80,6 +80,7 @@ REDIS_URL=${{Redis.REDIS_URL}}
 PORT=8080
 TRUST_PROXY=true
 CASE_TTL_HOURS=24
+RETENTION_PURGE_ENABLED=false
 ALLOWED_ORIGINS=https://unseen.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
@@ -177,6 +178,42 @@ Open the website. The nav should show **API online**, and the pills above the sa
    ```
 
    It should say `blocked : True`. Withdraw the case when you're done.
+
+## 6. Automatic deletion (off until you switch it on)
+
+The API can delete what is no longer needed:
+
+| What | Deleted |
+|---|---|
+| Real cases opened but never submitted | the whole case, 30 days after it was opened |
+| Withdrawn and rejected cases | incident details, takedown tracker and fingerprints, 30 days after the case ended (a tracker changed later: 30 days after that change). The case row stays |
+| Cases waiting for review, approved cases, expired sandbox cases | nothing |
+| Audit log | nothing. Each deletion adds a row, and the chain stays valid |
+
+**Deleted data can't be brought back**, except from a database backup made before. The other way round, such a backup still holds what was deleted, so don't keep backups longer than needed.
+
+Deploying this version deletes nothing. The first time, do this in order, with the API already updated (it adds migration 0009 when it starts):
+
+1. **Look.** This changes nothing, PostgreSQL runs it as a read-only transaction. It needs the [Railway CLI](https://docs.railway.com/cli/ssh), linked to the project:
+
+   ```powershell
+   railway ssh -s api -- unseen-api purge --dry-run
+   ```
+
+   It prints how many cases, incident details, trackers and fingerprints are due, and no case numbers.
+2. **Delete once by hand**, if the numbers look right:
+
+   ```powershell
+   railway ssh -s api -- unseen-api purge --execute
+   ```
+
+   Running it again is safe: it finds nothing. If it is cut off, run it again and it goes on where it stopped. A case someone is using at that moment is counted as skipped and left for the next run.
+3. **Switch on the daily run:** set `RETENTION_PURGE_ENABLED=true` on `api`. It runs 10 minutes after every start and then every 24 hours. The deploy log says `retention: the 30-day deletion runs once a day`, or that it is off.
+4. Remove the sentence about the first run from "How long we keep it" on `/privacy` (`web/src/pages/Privacy.tsx`), because it is no longer true.
+
+To stop it, set the variable to `false`.
+
+The job only cleans PostgreSQL. A webhook that failed for good stays in the Redis list `unseen:dead` with its fingerprint until someone deletes it.
 
 ## When something is wrong
 
