@@ -1,10 +1,12 @@
 //! A small job queue on top of Redis.
 //!
-//! Three Redis keys (with a prefix, `unseen` by default):
-//! - `unseen:jobs`  a list. The API pushes new jobs on the left, the worker takes them from the right (first in, first out).
+//! The Redis keys (with a prefix, `unseen` by default):
+//! - `unseen:jobs`  a list. The API's outbox dispatcher pushes new jobs on the left, the worker takes them from the right (first in, first out).
 //! - `unseen:retry` a sorted set. Jobs that failed wait here, scored by the time (in ms) they may be tried again.
 //! - `unseen:dead`  a list of jobs that gave up, kept so a person can look at them.
 //! - `unseen:log:<case_id>` a short history of each case's deliveries (see `delivery_log`).
+//! - `unseen:version:<case_id>` the newest `event_version` queued for a case, so that an older
+//!   job that comes back late can be recognised.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +16,20 @@ use redis::{AsyncCommands, aio::ConnectionManager};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::delivery_log::{DeliveryLogEntry, LOG_MAX_ENTRIES, LOG_TTL_SECS};
+use crate::delivery_log::{DeliveryLogEntry, LOG_MAX_ENTRIES, LOG_TTL_SECS, Stage};
 use crate::job::Job;
+
+/// How long a case's newest version is remembered after its last job was queued. Far longer
+/// than any retry takes.
+const VERSION_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Remember a case's newest version. Never lowers it: a dispatcher that was held up may
+/// queue an old job after a newer one.
+const RAISE_VERSION: &str = r#"
+if tonumber(ARGV[1]) >= tonumber(redis.call('GET', KEYS[1]) or '0') then
+    redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+end
+"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
@@ -48,6 +62,11 @@ impl QueueKeys {
     /// Where one case's delivery history is kept.
     pub fn log(&self, case_id: Uuid) -> String {
         format!("{}:log:{case_id}", self.prefix)
+    }
+
+    /// Where the newest version queued for one case is kept.
+    pub fn version(&self, case_id: Uuid) -> String {
+        format!("{}:version:{case_id}", self.prefix)
     }
 }
 
@@ -86,14 +105,6 @@ impl Queue {
         Ok(())
     }
 
-    /// Like [`ping`](Self::ping), but give up after `limit` instead of waiting through every
-    /// reconnection try (about 15 seconds).
-    pub async fn ping_within(&self, limit: Duration) -> Result<(), QueueError> {
-        tokio::time::timeout(limit, self.ping())
-            .await
-            .map_err(|_| QueueError::TimedOut(limit))?
-    }
-
     /// Add a new job to the back of the line.
     pub async fn push(&self, job: &Job) -> Result<(), QueueError> {
         let mut c = self.conn.clone();
@@ -103,8 +114,9 @@ impl Queue {
         Ok(())
     }
 
-    /// Add several jobs to the back of the line, in order, with one Redis command: either
-    /// all of them are queued or none is.
+    /// Add several jobs to the back of the line, in order, in one Redis transaction: either
+    /// all of them are queued or none is. Also starts each one's delivery history with
+    /// "queued", and remembers the newest version of each case.
     pub async fn push_all(&self, jobs: &[Job]) -> Result<(), QueueError> {
         if jobs.is_empty() {
             return Ok(());
@@ -113,9 +125,29 @@ impl Queue {
             .iter()
             .map(serde_json::to_string)
             .collect::<Result<Vec<_>, _>>()?;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for Job { payload, .. } in jobs {
+            pipe.cmd("EVAL")
+                .arg(RAISE_VERSION)
+                .arg(1)
+                .arg(self.keys.version(payload.case_id))
+                .arg(payload.event_version)
+                .arg(VERSION_TTL_SECS);
+            let queued = DeliveryLogEntry::new(payload.event, Stage::Queued, 0);
+            self.add_log(&mut pipe, payload.case_id, &queued)?;
+        }
+        pipe.lpush(&self.keys.pending, texts);
         let mut c = self.conn.clone();
-        let _: () = c.lpush(&self.keys.pending, texts).await?;
+        let _: () = pipe.query_async(&mut c).await?;
         Ok(())
+    }
+
+    /// The newest version queued for a case; 0 if unknown.
+    pub async fn newest_version(&self, case_id: Uuid) -> Result<i64, QueueError> {
+        let mut c = self.conn.clone();
+        let version: Option<i64> = c.get(self.keys.version(case_id)).await?;
+        Ok(version.unwrap_or(0))
     }
 
     /// Take the oldest waiting job, if there is one. Doesn't wait.
@@ -191,15 +223,24 @@ impl Queue {
         case_id: Uuid,
         entry: &DeliveryLogEntry,
     ) -> Result<(), QueueError> {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        self.add_log(&mut pipe, case_id, entry)?;
         let mut c = self.conn.clone();
+        let _: () = pipe.query_async(&mut c).await?;
+        Ok(())
+    }
+
+    fn add_log(
+        &self,
+        pipe: &mut redis::Pipeline,
+        case_id: Uuid,
+        entry: &DeliveryLogEntry,
+    ) -> Result<(), QueueError> {
         let key = self.keys.log(case_id);
-        let _: () = redis::pipe()
-            .atomic()
-            .rpush(&key, serde_json::to_string(entry)?)
+        pipe.rpush(&key, serde_json::to_string(entry)?)
             .ltrim(&key, -LOG_MAX_ENTRIES, -1)
-            .expire(&key, LOG_TTL_SECS)
-            .query_async(&mut c)
-            .await?;
+            .expire(&key, LOG_TTL_SECS);
         Ok(())
     }
 
@@ -213,7 +254,7 @@ impl Queue {
             .collect())
     }
 
-    /// Delete all three keys. Used by tests.
+    /// Delete the three job lists. Used by tests.
     pub async fn clear(&self) -> Result<(), QueueError> {
         let mut c = self.conn.clone();
         let _: () = c
@@ -238,6 +279,10 @@ mod tests {
         assert_eq!(
             k.log(Uuid::nil()),
             "demo:log:00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            k.version(Uuid::nil()),
+            "demo:version:00000000-0000-0000-0000-000000000000"
         );
     }
 
@@ -283,6 +328,25 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
+    async fn the_newest_version_never_goes_down() {
+        let q = fresh_queue().await;
+        let case = Uuid::new_v4();
+        assert_eq!(q.newest_version(case).await.unwrap(), 0, "unknown");
+        for (queued, newest) in [(1, 1), (10, 10), (9, 10), (0, 10), (11, 11)] {
+            let job = Job::new(Event::HashAdded, case, "a").with_version(queued);
+            q.push_all(&[job]).await.unwrap();
+            assert_eq!(q.newest_version(case).await.unwrap(), newest);
+        }
+        let log = q.delivery_log(case).await.unwrap();
+        assert_eq!(log.len(), 5);
+        assert!(log.iter().all(|e| e.stage == Stage::Queued));
+        let keys = [q.keys.log(case), q.keys.version(case)];
+        let _: () = q.conn.clone().del(&keys).await.unwrap();
+        q.clear().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
     async fn retries_wait_until_they_are_due() {
         let q = fresh_queue().await;
         let job = Job::new(Event::HashAdded, Uuid::new_v4(), "a");
@@ -307,7 +371,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
     async fn delivery_log_keeps_entries_in_order() {
-        use crate::delivery_log::{DeliveryLogEntry, Stage};
         let q = fresh_queue().await;
         let case = Uuid::new_v4();
         assert!(q.delivery_log(case).await.unwrap().is_empty());

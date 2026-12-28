@@ -12,7 +12,8 @@
 //! Only `approved` cases are ever sent to a platform. `rejected`, `withdrawn` and
 //! `expired` are final. Every change goes through [`transition`], which refuses moves
 //! the table above doesn't allow, refuses to act if another request changed the case
-//! first, and writes an audit row in the same transaction.
+//! first, and writes an audit row and the platform webhooks (see [`crate::outbox`]) in the
+//! same transaction.
 
 pub mod credentials;
 
@@ -25,6 +26,7 @@ use uuid::Uuid;
 
 use crate::audit::{self, Actor};
 use crate::error::ApiError;
+use crate::outbox;
 
 /// Demo case or real case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
@@ -124,10 +126,10 @@ pub struct Transitioned {
     pub from: CaseStatus,
     pub to: CaseStatus,
     pub status_changed_at: DateTime<Utc>,
-    /// The platform webhook this change calls for. The caller queues it (one per hash)
-    /// before committing, as the Day 1 code does.
+    /// The platform webhook this change calls for, one per hash. Already in the outbox: it is
+    /// sent once the caller commits, and never if it doesn't.
     pub event: Option<Event>,
-    /// The case's fingerprints, for those webhooks.
+    /// The case's fingerprints, if platforms are told.
     pub hashes: Vec<String>,
 }
 
@@ -197,14 +199,14 @@ pub async fn transition(
     .await?;
 
     let event = platform_event(from, to);
-    let hashes = if event.is_some() {
-        sqlx::query_scalar("SELECT hash_hex FROM hashes WHERE case_id = $1 ORDER BY id")
+    let mut hashes = Vec::new();
+    if let Some(event) = event {
+        hashes = sqlx::query_scalar("SELECT hash_hex FROM hashes WHERE case_id = $1 ORDER BY id")
             .bind(case_id)
             .fetch_all(&mut **tx)
-            .await?
-    } else {
-        Vec::new()
-    };
+            .await?;
+        outbox::record(tx, case_id, event, &hashes).await?;
+    }
 
     Ok(Transitioned {
         kind,

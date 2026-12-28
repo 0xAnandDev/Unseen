@@ -1,4 +1,4 @@
-//! The "job" the API puts in Redis, and the webhook body the worker sends.
+//! The "job" the API's outbox dispatcher puts in Redis, and the webhook body the worker sends.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,11 @@ pub struct WebhookPayload {
     /// can ignore a webhook it has already processed (retries can cause duplicates).
     pub id: Uuid,
     pub event: Event,
+    /// Goes up with every change to the case that platforms are told about; the webhooks of
+    /// one change share it. One that is lower than a version already seen for the case is out
+    /// of date. 0 in jobs queued before versions existed.
+    #[serde(default)]
+    pub event_version: i64,
     pub case_id: Uuid,
     /// The 64-character hex fingerprint. Never the image.
     pub hash: String,
@@ -53,12 +58,18 @@ impl Job {
             payload: WebhookPayload {
                 id: Uuid::new_v4(),
                 event,
+                event_version: 0,
                 case_id,
                 hash: hash.into(),
                 occurred_at: Utc::now(),
             },
             attempt: 0,
         }
+    }
+
+    pub fn with_version(mut self, event_version: i64) -> Self {
+        self.payload.event_version = event_version;
+        self
     }
 }
 
@@ -89,13 +100,14 @@ mod tests {
     }
 
     #[test]
-    fn job_json_is_flat_and_attempt_defaults_to_zero() {
+    fn job_json_is_flat_and_missing_numbers_default_to_zero() {
         let job = Job::new(Event::HashRemoved, Uuid::new_v4(), "00".repeat(32));
         let mut value = serde_json::to_value(&job).unwrap();
         assert_eq!(value["event"], "hash.removed");
         value.as_object_mut().unwrap().remove("attempt");
+        value.as_object_mut().unwrap().remove("event_version");
         let back: Job = serde_json::from_value(value).unwrap();
-        assert_eq!(back.attempt, 0);
+        assert_eq!((back.attempt, back.payload.event_version), (0, 0));
     }
 
     #[test]

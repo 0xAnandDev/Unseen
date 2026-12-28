@@ -1,8 +1,10 @@
 //! API integration tests: the real app against the real Postgres and Redis.
 //!
 //! Start both first (`docker compose up -d`), then run `cargo test -- --ignored`.
-//! Settings come from the `.env` file at the repo root. Each test uses its own
-//! Redis key prefix, so it never touches the queue a running worker reads.
+//! Settings come from the `.env` file at the repo root. The tests use a database of their own
+//! (`unseen_test`) and a Redis key prefix each, so a running API or worker never sees them.
+
+mod support;
 
 use std::net::SocketAddr;
 
@@ -14,14 +16,13 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
+use support::{events, random_hash};
 use tower::ServiceExt;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
     expire_cases_before,
 };
 use unseen_common::{
-    delivery_log::Stage,
     job::Event,
     queue::{Queue, QueueSizes},
 };
@@ -44,17 +45,13 @@ async fn setup_with(demo: DemoLinks) -> (Router, Queue) {
 
 async fn state_with(demo: DemoLinks, web: WebSettings) -> (AppState, Queue) {
     dotenvy::dotenv().ok();
-    let db = std::env::var("DATABASE_URL").expect("DATABASE_URL (see .env.example)");
-    let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&db)
-        .await
-        .expect("Postgres must be running");
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let queue = Queue::connect(&redis, &format!("unseen-test-{}", Uuid::new_v4()))
-        .await
-        .expect("Redis must be running");
+    let pool = support::shared_pool(2).await;
+    let queue = Queue::connect(
+        &support::redis_url(),
+        &format!("unseen-test-{}", Uuid::new_v4()),
+    )
+    .await
+    .expect("Redis must be running");
     (
         AppState {
             pool,
@@ -89,16 +86,15 @@ fn post(path: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+fn case_id_of(created: &Value) -> Uuid {
+    created["case_id"].as_str().unwrap().parse().unwrap()
+}
+
 fn withdraw(case_id: &str, key: &str) -> Request<Body> {
     Request::delete(format!("/api/hashes/{case_id}"))
         .header("x-secret-key", key)
         .body(Body::empty())
         .unwrap()
-}
-
-/// A random hash, so tests never collide with each other or old data.
-fn random_hash() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 #[tokio::test]
@@ -115,8 +111,9 @@ async fn health_checks_database_and_redis() {
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
-async fn submitting_a_hash_queues_a_hash_added_job() {
-    let (app, queue) = setup().await;
+async fn submitting_a_hash_saves_a_hash_added_webhook() {
+    let (state, queue) = state_with(DemoLinks::default(), WebSettings::default()).await;
+    let app = app(state.clone());
     let hash = random_hash();
 
     let (status, body) = call(
@@ -126,26 +123,26 @@ async fn submitting_a_hash_queues_a_hash_added_job() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    let job = queue.pop().await.unwrap().expect("a job was queued");
-    assert_eq!(job.payload.event, Event::HashAdded);
-    assert_eq!(job.payload.case_id.to_string(), body["case_id"]);
     assert_eq!(
-        job.payload.hash, hash,
-        "the queued hash is the normalised (lowercase) one"
+        events(&state.pool, case_id_of(&body)).await,
+        [(Event::HashAdded, 1, hash)],
+        "exactly one, with the normalised (lowercase) hash"
     );
-    assert_eq!(job.attempt, 0);
-    assert_eq!(queue.pop().await.unwrap(), None, "exactly one job");
-    queue.clear().await.unwrap();
+    assert_eq!(
+        queue.pop().await.unwrap(),
+        None,
+        "requests don't touch Redis"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
-async fn withdrawing_queues_a_hash_removed_job() {
-    let (app, queue) = setup().await;
+async fn withdrawing_saves_a_hash_removed_webhook() {
+    let (state, queue) = state_with(DemoLinks::default(), WebSettings::default()).await;
+    let app = app(state.clone());
     let hash = random_hash();
     let (_, created) = call(&app, post("/api/hashes", json!({ "hash": hash }))).await;
     let case_id = created["case_id"].as_str().unwrap();
-    queue.pop().await.unwrap(); // the "added" job
 
     let (status, _) = call(
         &app,
@@ -154,20 +151,26 @@ async fn withdrawing_queues_a_hash_removed_job() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    let job = queue.pop().await.unwrap().expect("a job was queued");
-    assert_eq!(job.payload.event, Event::HashRemoved);
-    assert_eq!(job.payload.case_id.to_string(), case_id);
     assert_eq!(
-        job.payload.hash, hash,
+        events(&state.pool, case_id_of(&created)).await,
+        [
+            (Event::HashAdded, 1, hash.clone()),
+            (Event::HashRemoved, 2, hash)
+        ],
         "the platform needs to know which hash to unblock"
     );
-    queue.clear().await.unwrap();
+    assert_eq!(
+        queue.pop().await.unwrap(),
+        None,
+        "requests don't touch Redis"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
-async fn failed_requests_queue_nothing() {
-    let (app, queue) = setup().await;
+async fn failed_requests_save_no_webhook() {
+    let (state, queue) = state_with(DemoLinks::default(), WebSettings::default()).await;
+    let app = app(state.clone());
 
     // Invalid hash.
     let (status, _) = call(&app, post("/api/hashes", json!({ "hash": "xyz" }))).await;
@@ -175,13 +178,14 @@ async fn failed_requests_queue_nothing() {
 
     // Wrong secret key.
     let (_, created) = call(&app, post("/api/hashes", json!({ "hash": random_hash() }))).await;
-    queue.pop().await.unwrap();
     let (status, _) = call(
         &app,
         withdraw(created["case_id"].as_str().unwrap(), "wrong"),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let saved = events(&state.pool, case_id_of(&created)).await;
+    assert_eq!(saved.len(), 1, "only the hash.added: {saved:?}");
 
     // Unknown case.
     let (status, _) = call(&app, withdraw(&Uuid::new_v4().to_string(), "x")).await;
@@ -234,35 +238,6 @@ async fn search_still_finds_near_duplicates() {
 
 fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
-}
-
-#[tokio::test]
-#[ignore = "needs Postgres and Redis: docker compose up -d, then cargo test -- --ignored"]
-async fn delivery_history_starts_with_queued() {
-    let (app, queue) = setup().await;
-    let (_, created) = call(&app, post("/api/hashes", json!({ "hash": random_hash() }))).await;
-    let case_id = created["case_id"].as_str().unwrap();
-
-    let (status, body) = call(&app, get(&format!("/api/hashes/{case_id}/deliveries"))).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["case_id"], case_id);
-    let list = body["deliveries"].as_array().unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["event"], "hash.added");
-    assert_eq!(
-        list[0]["stage"],
-        serde_json::to_value(Stage::Queued).unwrap()
-    );
-
-    // An unknown case simply has no history.
-    let (status, body) = call(
-        &app,
-        get(&format!("/api/hashes/{}/deliveries", Uuid::new_v4())),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["deliveries"], json!([]));
-    queue.clear().await.unwrap();
 }
 
 #[tokio::test]
@@ -449,8 +424,7 @@ async fn old_cases_expire_and_are_unblocked() {
     let router = app(state.clone());
     let hash = random_hash();
     let (_, created) = call(&router, post("/api/hashes", json!({ "hash": hash }))).await;
-    let case_id: Uuid = created["case_id"].as_str().unwrap().parse().unwrap();
-    queue.pop().await.unwrap(); // the "added" job
+    let case_id = case_id_of(&created);
 
     // Pretend this case was made in the year 2000, and expire everything before 2001,
     // so the test never touches anyone's real data.
@@ -462,14 +436,14 @@ async fn old_cases_expire_and_are_unblocked() {
     let cutoff = "2001-01-01T00:00:00Z".parse().unwrap();
     assert_eq!(expire_cases_before(&state, cutoff).await.unwrap(), 1);
 
-    let job = queue
-        .pop()
-        .await
-        .unwrap()
-        .expect("an unblock job was queued");
-    assert_eq!(job.payload.event, Event::HashRemoved);
-    assert_eq!(job.payload.case_id, case_id);
-    assert_eq!(job.payload.hash, hash);
+    let saved = events(&pool, case_id).await;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1], (Event::HashRemoved, 2, hash));
+    assert_eq!(
+        queue.pop().await.unwrap(),
+        None,
+        "expiry doesn't touch Redis"
+    );
     assert_eq!(
         expire_cases_before(&state, cutoff).await.unwrap(),
         0,

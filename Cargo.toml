@@ -1,6 +1,6 @@
 # One "workspace" holds all the Rust programs, so they share versions and one build folder.
 #   common         - code shared by everyone: hash helpers, the job format, webhook signing, the Redis queue
-#   api            - the public HTTP API (Week 1), now also puts a job in Redis for every change
+#   api            - the public HTTP API (Week 1), also saves a webhook event with every change and moves it to Redis
 #   worker         - takes jobs out of Redis and delivers them as signed webhooks, with retries
 #   mock-platform  - a pretend social network that receives the webhooks and blocks matching uploads
 [workspace]
@@ -10,6 +10,7 @@ members = ["common", "api", "worker", "mock-platform"]
 [workspace.dependencies]
 unseen-common = { path = "common" }
 mock-platform = { path = "mock-platform" }
+unseen-worker = { path = "worker" }
 
 # Encrypts complaints at rest. Nonces come from `rand`, so its own random source is left out.
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }

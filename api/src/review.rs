@@ -10,11 +10,9 @@
 //! ([`REVIEWABLE`]). There is no image to show: Unseen never has one. A case that may show
 //! someone under 18 can only be rejected.
 //!
-//! Approving queues one `hash.added` webhook per fingerprint before the decision is
-//! committed. If Redis can't take them, the case stays `pending_review` and the answer is
-//! `503`, so a case is never `approved` without its webhooks being queued.
-
-use std::time::Duration;
+//! Approving commits one `hash.added` webhook per fingerprint together with the decision
+//! (see [`crate::outbox`]), so a case is never `approved` without its webhooks, and no
+//! webhook is ever sent for a decision that wasn't saved. Redis may be down meanwhile.
 
 use axum::{
     Json,
@@ -35,7 +33,7 @@ use crate::dossier::AttestationRecord;
 use crate::error::{ApiError, ErrorBody};
 use crate::extract::{Json as Body, Path, Query};
 use crate::reviewer::{ReviewerSession, SCOPE_READ, SCOPE_WRITE};
-use crate::{AppState, audit, queue_platform_event};
+use crate::{AppState, audit};
 
 /// The statuses reviewers can see: waiting for them, or decided by them. Not `submitted`
 /// (not sent for review yet) and not `withdrawn` (the person took it back).
@@ -49,8 +47,6 @@ pub const MAX_LIMIT: i64 = 100;
 /// A case that has waited longer than this moves up to the second band, so that a steady
 /// stream of urgent cases can't keep the others waiting forever.
 pub const LONG_WAIT: TimeDelta = TimeDelta::hours(48);
-/// How long an approval waits for Redis to show it is up.
-const REDIS_CHECK: Duration = Duration::from_secs(3);
 /// Longest `reason`, in characters.
 pub const MAX_REASON: usize = 1000;
 
@@ -661,7 +657,8 @@ pub struct DecisionReceipt {
     #[schema(example = "asha.r")]
     pub reviewed_by: String,
     pub reviewed_at: DateTime<Utc>,
-    /// `hash.added` webhooks queued: one per fingerprint when approved, 0 when rejected.
+    /// `hash.added` webhooks saved with the decision, to be sent within moments: one per
+    /// fingerprint when approved, 0 when rejected.
     pub webhooks_queued: usize,
 }
 
@@ -684,7 +681,6 @@ pub struct DecisionReceipt {
         (status = 404, description = "No intake case with this number", body = ErrorBody),
         (status = 409, description = "The case is not `pending_review`: already decided, withdrawn, or not sent for review", body = ErrorBody),
         (status = 422, description = "Approving a case that may show someone under 18, a rejection with neither a `reason` nor a `rejection_code`, a `reason` over 1000 characters, or the body has the wrong shape", body = ErrorBody),
-        (status = 503, description = "The platform notifications could not be queued; the case is still `pending_review`", body = ErrorBody),
     )
 )]
 pub async fn decide(
@@ -698,11 +694,6 @@ pub async fn decide(
     let rejection_code = body.checked_code()?;
     let reason = body.checked_reason()?;
     let number = credentials::normalize_case_number(&case_number).ok_or_else(no_such_case)?;
-    if body.decision == Decision::Approve {
-        // Before anything is locked: waiting for a dead Redis while holding the audit log's
-        // lock would stall every other request that writes to it.
-        state.queue.ping_within(REDIS_CHECK).await?;
-    }
 
     let mut tx = state.pool.begin().await?;
     let case: Option<(Uuid, bool)> = sqlx::query_as(
@@ -717,7 +708,7 @@ pub async fn decide(
     .fetch_optional(&mut *tx)
     .await?;
     let (case_id, possible_minor) = case.ok_or_else(no_such_case)?;
-    // Writes the audit row too, with the reviewer as the actor.
+    // Writes the audit row and the webhooks too, with the reviewer as the actor.
     let moved = cases::transition(
         &mut tx,
         case_id,
@@ -748,7 +739,6 @@ pub async fn decide(
     .bind(rejection_code)
     .execute(&mut *tx)
     .await?;
-    queue_platform_event(&state, case_id, &moved).await?;
     tx.commit().await?;
 
     tracing::info!(%case_id, reviewer_id = %session.reviewer_id, to = moved.to.as_str(), "case reviewed");

@@ -17,7 +17,7 @@ pub const LOG_MAX_ENTRIES: isize = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
-    /// The API saved the change and put a job in the queue.
+    /// The change was saved and its job is in the queue.
     Queued,
     /// The platform answered 2xx.
     Delivered,

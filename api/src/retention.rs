@@ -8,6 +8,9 @@
 //! | Cases waiting for review, and approved ones | nothing |
 //! | Audit log | nothing, ever |
 //!
+//! The webhooks in the outbox hold the fingerprints too, so they go together with them. Only
+//! one that Redis hasn't taken yet stays until it has: a `hash.removed` must reach platforms.
+//!
 //! A tracker saved after its case ended is kept for 30 days from the last save, because a
 //! notice still counts after a reviewer rejected the case.
 //!
@@ -142,13 +145,15 @@ async fn due(
                    EXISTS (SELECT 1 FROM case_complaints x WHERE x.case_id = c.id) AS complaint,
                    EXISTS (SELECT 1 FROM case_reports r WHERE r.case_id = c.id
                            AND (c.status = 'submitted' OR r.updated_at < $1)) AS reports,
-                   (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hashes
+                   (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hashes,
+                   EXISTS (SELECT 1 FROM outbox_events o WHERE o.case_id = c.id
+                           AND o.dispatched_at IS NOT NULL) AS webhooks
             FROM cases c
             WHERE ($2::uuid IS NULL OR c.id = $2)
               AND ((c.status = 'submitted' AND c.kind = 'intake' AND c.created_at < $1)
                    OR (c.status IN ('withdrawn', 'rejected') AND c.status_changed_at < $1))
         ) q
-        WHERE status = 'submitted' OR complaint OR reports OR hashes > 0
+        WHERE status = 'submitted' OR complaint OR reports OR hashes > 0 OR webhooks
         ORDER BY created_at, id
         "#,
     )
@@ -201,10 +206,12 @@ pub async fn purge(pool: &PgPool, now: DateTime<Utc>) -> Result<Report, sqlx::Er
                 .execute(&mut *tx)
                 .await?;
         } else {
-            sqlx::query("DELETE FROM hashes WHERE case_id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            for sql in [
+                "DELETE FROM hashes WHERE case_id = $1",
+                "DELETE FROM outbox_events WHERE case_id = $1 AND dispatched_at IS NOT NULL",
+            ] {
+                sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+            }
             // Saving a tracker doesn't lock the case, so its age is checked once more here.
             delete_details(&mut tx, id, Some(cutoff)).await?;
         }

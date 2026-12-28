@@ -3,7 +3,8 @@
 //! In a loop it:
 //! 1. moves any failed jobs whose wait is over back into the queue,
 //! 2. takes one job out of Redis,
-//! 3. sends it to the platform as a signed webhook,
+//! 3. drops it if it is a `hash.added` that a newer change to the case (a withdrawal) has
+//!    overtaken, otherwise sends it to the platform as a signed webhook,
 //! 4. on a temporary failure (HTTP 5xx, 408, 429, network error) parks it for a
 //!    while (1s, 2s, 4s, 8s ... "exponential backoff") and tries again later;
 //!    on a permanent failure (other 4xx) or after too many tries, moves it to
@@ -16,7 +17,7 @@ use rand::Rng;
 use tokio::sync::watch;
 use unseen_common::{
     delivery_log::{DeliveryLogEntry, Stage},
-    job::WebhookPayload,
+    job::{Event, Job, WebhookPayload},
     queue::{Queue, QueueError},
     signing::{EVENT_HEADER, IDEMPOTENCY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, sign},
 };
@@ -149,6 +150,11 @@ impl Worker {
         let Some(mut job) = self.queue.pop().await? else {
             return Ok(false);
         };
+        if self.is_overtaken(&job).await? {
+            tracing::info!(id = %job.payload.id, case_id = %job.payload.case_id,
+                "dropped a hash.added that a newer change to the case has overtaken");
+            return Ok(true);
+        }
         job.attempt += 1;
         let id = job.payload.id;
         let event = job.payload.event.as_str();
@@ -197,6 +203,31 @@ impl Worker {
             tracing::warn!(%id, error = %e, "could not record delivery history");
         }
         Ok(true)
+    }
+
+    /// Whether this would block a fingerprint that has been withdrawn since. Checked before
+    /// every try, because a withdrawal can be delivered while an older job waits for its
+    /// retry. A `hash.removed` is always sent: it can only unblock.
+    async fn is_overtaken(&self, job: &Job) -> Result<bool, QueueError> {
+        let WebhookPayload {
+            event,
+            event_version,
+            case_id,
+            ..
+        } = job.payload;
+        if event != Event::HashAdded {
+            return Ok(false);
+        }
+        match self.queue.newest_version(case_id).await {
+            Ok(newest) => Ok(event_version < newest),
+            Err(e) => {
+                // Already taken off the queue, so put it back rather than lose it.
+                self.queue
+                    .schedule_retry(job, Utc::now().timestamp_millis())
+                    .await?;
+                Err(e)
+            }
+        }
     }
 
     /// Keep working until `shutdown` turns true. A job being delivered is always

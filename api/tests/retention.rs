@@ -18,10 +18,11 @@ use tower::ServiceExt;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, audit,
     crypto::ComplaintKey,
+    outbox,
     retention::{Report, dry_run, purge},
     session::{self, SCOPE_READ},
 };
-use unseen_common::queue::Queue;
+use unseen_common::{job::Event, queue::Queue};
 use uuid::Uuid;
 
 const COMPLAINT: &str = "/api/cases/me/complaint";
@@ -180,6 +181,7 @@ impl TestDb {
             "hashes",
             "case_complaints",
             "case_reports",
+            "outbox_events",
             "audit_logs",
         ] {
             let rows: Vec<String> = sqlx::query_scalar(&format!(
@@ -572,5 +574,57 @@ async fn deleting_my_details_needs_a_session_that_may_write() {
         assert_eq!(status, expected);
     }
     assert_eq!(db.rows(id).await, FULL);
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn fingerprints_in_the_outbox_go_too_but_never_an_unsent_removal() {
+    let db = TestDb::new().await;
+    let pool = &db.state.pool;
+    let (id, _) = db.case().await;
+    db.age(id, "approved", Duration::zero()).await;
+    let mut tx = pool.begin().await.unwrap();
+    for event in [Event::HashAdded, Event::HashRemoved] {
+        outbox::record(&mut tx, id, event, &["ab".repeat(32)])
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let sent = async |event: Event| {
+        sqlx::query("UPDATE outbox_events SET dispatched_at = now() WHERE event_type = $1")
+            .bind(event.as_str())
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    let left = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT event_type FROM outbox_events WHERE case_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    sent(Event::HashAdded).await;
+    db.age(id, "withdrawn", just_under()).await;
+    purge(pool, Utc::now()).await.unwrap();
+    assert_eq!(left().await, ["hash.added", "hash.removed"], "not due yet");
+
+    // Due, but Redis has been down since the withdrawal: the platform still has to hear of it.
+    db.age(id, "withdrawn", just_over()).await;
+    purge(pool, Utc::now()).await.unwrap();
+    assert_eq!(db.rows(id).await, EMPTIED);
+    assert_eq!(left().await, ["hash.removed"]);
+    assert_eq!(
+        purge(pool, Utc::now()).await.unwrap(),
+        Report::default(),
+        "nothing more to do until it is sent"
+    );
+
+    // Once it is, the next run takes it.
+    sent(Event::HashRemoved).await;
+    assert_eq!(purge(pool, Utc::now()).await.unwrap().ended_cases, 1);
+    assert!(left().await.is_empty());
+    assert_eq!(purge(pool, Utc::now()).await.unwrap(), Report::default());
     db.finish().await;
 }

@@ -30,5 +30,6 @@ utoipa = { workspace = true }
 
 [dev-dependencies]
 mock-platform = { workspace = true }
+unseen-worker = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
