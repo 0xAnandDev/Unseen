@@ -32,7 +32,7 @@ Reporting a leaked intimate image usually means handing that image to one more s
 3. **Review.** A reviewer approves or rejects the case without ever seeing the image.
 4. **Block.** Platforms receive the fingerprint by signed webhook and can refuse re-uploads, including resized and recompressed copies.
 
-**Worth a look if you are reading the code:** a PDQ implementation in plain TypeScript checked bit for bit against Meta's reference, near-duplicate search in PostgreSQL, a Redis-backed webhook worker with retries and a dead-letter list, hand-built session, lockout and encryption layers with tests, and an API reference page generated from the live OpenAPI document.
+**Worth a look if you are reading the code:** a PDQ implementation in plain TypeScript checked bit for bit against Meta's reference, near-duplicate search in PostgreSQL, a transactional outbox feeding a Redis-backed webhook worker with retries and a dead-letter list, hand-built session, lockout and encryption layers with tests, and an API reference page generated from the live OpenAPI document.
 
 **Try it in a minute:** open the [sandbox](https://unseen-1bm.pages.dev/sandbox), choose **See it work**, then **Use a sample photo**.
 
@@ -47,11 +47,11 @@ flowchart LR
 
     subgraph backend["Unseen backend"]
         api["Rust API<br/>(Axum)"]
-        db[("PostgreSQL<br/>hashes, encrypted details,<br/>audit log")]
+        db[("PostgreSQL<br/>hashes, encrypted details,<br/>audit log, webhook outbox")]
         redis[("Redis<br/>job queue")]
         worker["Webhook worker"]
         api --> db
-        api -->|"sandbox: at once<br/>real case: once approved"| redis
+        db -->|"outbox, after commit<br/>sandbox: at once<br/>real case: once approved"| redis
         redis --> worker
     end
 
@@ -96,7 +96,7 @@ What Unseen stores, and for how long, is written in plain English on the [privac
 | Frontend | React 19, TypeScript, Vite, React Router, Motion. PDQ hashing in plain TypeScript |
 | API | Rust, Axum, SQLx, utoipa (OpenAPI 3.1) |
 | Database | PostgreSQL 16, with Hamming-distance search using `bit_count()` |
-| Queue and worker | Redis 7, Rust worker with exponential backoff and a dead-letter list |
+| Queue and worker | PostgreSQL transactional outbox, Redis 7, Rust worker with exponential backoff and a dead-letter list |
 | Security | Argon2id, AES-256-GCM, HS256 session tokens, HMAC-SHA256 webhooks, tiered rate limits |
 | Mock platform | Rust and Axum service that verifies webhooks and keeps a blocklist |
 | Infrastructure | Docker Compose, GitHub Actions, Railway (backend), Cloudflare Pages (website) |
@@ -160,8 +160,8 @@ Watch the worker's terminal: with `MOCK_FAILURE_RATE=0.2` some deliveries log `w
 ## Tests
 
 ```powershell
-cargo test                       # unit tests + tests that need no database (117 tests)
-cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (216 tests)
+cargo test                       # unit tests + tests that need no database (118 tests)
+cargo test -- --include-ignored  # also the ones that need Postgres and Redis running (225 tests)
 cd web; npm test                 # the in-browser hashing (checked bit-for-bit against Meta's PDQ), the /docs reader, the API client and the case and reviewer helpers, Quick exit, the safety questions and the takedown notices, the takedown tracker, deleting saved details, video frames (154 tests)
 ```
 
@@ -170,16 +170,17 @@ cd web; npm test                 # the in-browser hashing (checked bit-for-bit a
 
 | Where | What it covers |
 |---|---|
-| `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, delayed retries, dead letters |
+| `common` | Hash checks, Hamming distance, job JSON format, HMAC signing against a known value, rejection of a tampered body / wrong secret / old timestamp, Redis queue order, a case's newest version never goes down, delayed retries, dead letters |
 | `worker` | Which HTTP codes retry, backoff doubling and cap, jitter bounds; real deliveries to the mock platform; with Redis: retries until the platform recovers, gives up after max attempts, no retry on 400, end to end against a platform failing 50% of the time |
 | `mock-platform` | Blocklist reloaded after a restart skips withdrawn cases. Valid webhook blocks, wrong secret / tampered body / old / unsigned webhooks get 401, duplicates applied once, withdraw unblocks, late "added" after "removed" ignored, every fingerprint of a case is blocked, simulated 500 changes nothing, upload checks by distance |
 | `api` unit tests | Case state machine (every one of the 36 state pairs), PIN and case-number format and entropy, Argon2id round trip, audit digest chain catches an edited or removed row. Rate limit tiers per route, headers and `429` with `Retry-After`, tiers and visitors counted separately, sign-in allows 5 a minute, IPv6 /64 grouping, error codes and their `WWW-Authenticate` / `Retry-After` headers. Case session JWTs: shape and claims, 15-minute expiry, wrong key, changed claims or signature, `none` / other algorithms / `crit` refused, audience, junk; `JWT_CASE_KEY` must be 64 random hex; scope checks; lock durations double from 15 min to the 24 h cap. `docs/openapi.json` matches the code, the document is OpenAPI 3.1 and covers every public route, sessions use a bearer scheme with per-route scopes. Complaints: AES-256-GCM round trip, fresh nonces, another case / key / version or any changed byte refused, field checks name the field but never quote it. Takedown reports: a context of their own, so neither opens as the other, at most 20, field checks. NCRP narrative: only allowed characters come out, Indian scripts stay intact, filled up with case facts or cut to fit 200 to 1500 characters |
 | `api` (needs Postgres + Redis) | Migration 0002 turns old rows into sandbox cases; 0003 leaves them unlocked. Intake cases queue nothing and never show in search or the platform's list; attestation and hashes are checked; under 18 or "not sure" is refused and its hash not kept, by the API and by the database; submit, withdraw and double-withdraw through a case session; at sign-in a wrong PIN, an unknown or malformed case number all get the same `401`. Sign-in returns a 15-minute case-scoped JWT and audits its `jti`; `/api/cases/me/…` refuses missing, expired, foreign-key, unknown-case, wrong-audience, `alg: none` and pre-rotation tokens (`401`) and read-only tokens on writes (`403`); the old `x-recovery-pin` routes are gone. The 5th wrong PIN locks for 15 min with `Retry-After`, the right PIN is ignored while locked, a correct PIN resets the count, each further lock doubles up to 24 h, 20 parallel guesses check exactly 5 PINs, unknown numbers never lock, sign-in is rate limited per IP. Rotating the PIN shows it once, stores only a new Argon2id hash, clears the lock, ends every older session and returns a working one. Browsers may send `Authorization`; withdrawing an approved case unblocks every hash; two reviewers at once, one wins; audit log refuses changes, gets one row per change, keeps only an IP HMAC. Milestone 4: a complaint round-trips exactly and can be replaced, no table holds any of its text in readable form, one case never sees another's complaint (even if the rows are swapped), scopes, refused complaints save nothing, final cases take no changes, the dossier with and without `format=ncrp-in`, browsers may `PUT`. Takedown reports round-trip and are replaced as a whole, no table holds any of them in readable form, one case never sees another's and a complaint can't be swapped with a report list (even in the database), they can still change after the case is rejected, withdrawn or expired, scopes |
-| `api` `tests/review.rs` (needs Postgres + Redis) | Milestone 5: reviewer sign-in, its rate limit and its audit row; `/api/review/…` refuses victim sessions, other keys, audiences and expired tokens (`401`) and a read-only token on decisions (`403`), `/api/cases/me/…` refuses reviewer sessions; paging neither skips nor repeats a case and shows no hash, PIN or complaint text; the case view leaves out suspect, place and delay reason and is logged; approving queues `hash.added` for every hash and withdrawing afterwards `hash.removed`; rejecting needs a code or a reason and queues nothing; the queue is in band order with the reasons, the 48-hour rule and `sort=oldest`, and paging holds still while cases arrive, age and are decided; a possible minor can't be approved; the person sees the rejection code and never the note; two reviewers at once, the second gets `409`; with Redis down an approval changes nothing; the public upload check never reveals a real case |
-| `api` `tests/retention.rs` (needs Postgres + Redis; a database per test) | Each 30-day rule, five minutes before and after; approved and waiting cases kept however old; a dry run counts the same and changes no row; a second run and two at once; a case in use is skipped; a tracker changed later; the audit chain after every test. `DELETE /api/cases/me/details` in every status, twice, with the wrong scope, and never another case's |
-| `api` (needs Postgres + Redis, Day 1) | Submit queues `hash.added` with the normalised hash, withdraw queues `hash.removed`, failed requests queue nothing, search still works, health checks Redis, delivery history, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
+| `api` `tests/review.rs` (needs Postgres + Redis) | Milestone 5: reviewer sign-in, its rate limit and its audit row; `/api/review/…` refuses victim sessions, other keys, audiences and expired tokens (`401`) and a read-only token on decisions (`403`), `/api/cases/me/…` refuses reviewer sessions; paging neither skips nor repeats a case and shows no hash, PIN or complaint text; the case view leaves out suspect, place and delay reason and is logged; approving saves a `hash.added` for every hash and withdrawing afterwards a `hash.removed`; rejecting needs a code or a reason and tells no platform; the queue is in band order with the reasons, the 48-hour rule and `sort=oldest`, and paging holds still while cases arrive, age and are decided; a possible minor can't be approved; the person sees the rejection code and never the note; two reviewers at once, the second gets `409`; the public upload check never reveals a real case |
+| `api` `tests/outbox.rs` (needs Postgres + Redis; a database per test) | Phase 4, milestone 1: an approval that is rolled back, or whose commit fails, leaves no outbox event and no Redis job; approvals, withdrawals and expiry go through outbox, Redis and the real worker to a platform failing 30% of the time; five dispatchers at once send each event once and in order; an event waits for an earlier one that another dispatcher holds; a retried or late `hash.added` is dropped after the withdrawal; a crash after Redis took a job repeats the same `event_id` and the platform applies it once; with Redis down an approval is kept and sent later |
+| `api` `tests/retention.rs` (needs Postgres + Redis; a database per test) | Each 30-day rule, five minutes before and after; approved and waiting cases kept however old; a dry run counts the same and changes no row; a second run and two at once; a case in use is skipped; a tracker changed later; fingerprints in the outbox go too, but an unsent `hash.removed` stays until it is sent; the audit chain after every test. `DELETE /api/cases/me/details` in every status, twice, with the wrong scope, and never another case's |
+| `api` (needs Postgres + Redis, Day 1) | Submit saves a `hash.added` with the normalised hash, withdraw a `hash.removed`, failed requests save none and no request touches the job queue, search still works, health checks Redis, internal endpoint needs its token, upload check reaches the platform, CORS only for listed sites, per-visitor rate limit behind a proxy, old cases expire and unblock. Milestone 2: rate limit headers and `429` through the real app, bodies over 32 KiB get `413`, every error has a `code`, `/api/openapi.json` is served, browsers may read the rate limit headers |
 
-Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads.
+Tests that need Redis use their own random key prefix, so they never touch the queue a running worker reads. Tests that need PostgreSQL use a database `unseen_test`, made on first run next to the one in `DATABASE_URL`, or one of their own that is dropped afterwards, so a running API never sends their webhooks.
 
 After changing an endpoint, refresh the committed OpenAPI copy (the `openapi_snapshot_is_up_to_date` test fails until you do):
 
@@ -306,8 +307,8 @@ Reviewers sign in with `POST /api/auth/reviewer-session` and `{ "reviewer_id": "
   Within a band the longest wait comes first; `sort=oldest` ignores the bands. The band is worked out when the first page is loaded and never stored. The cursor carries that moment and the band, so while someone pages through, no case is skipped or repeated, and cases sent for review since then appear after a refresh.
 - `GET /api/review/cases/{case_number}` adds the PDQ hashes and the decrypted parts of the complaint a decision needs: category, time, platforms and narrative. The person's place, their reason for a delay and what they wrote about the suspect are left out (`has_suspect_details` says whether there is anything). Every look is written to the audit log.
 - `POST /api/review/cases/{case_number}/decision` with `{ "decision": "approve" }` or `{ "decision": "reject", "rejection_code": "unclear", "reason": "..." }`. Codes: `possible_minor`, `not_authorized`, `not_intimate`, `unclear`, `misuse`, `other` (also used when none is sent, and then `reason` is required). The person sees what the code means on `/case` (`rejection_code` in `GET /api/cases/me`), and for `possible_minor` the services for images of someone under 18; `reason` is an internal note they never see. A possible minor can't be approved (`422`). A case is decided once: of two reviewers answering at the same time, the second gets `409`. Who, when and the reason are kept on the case (`reviewed_by`, `reviewed_at`, `rejection_code`, `review_reason`), and the audit log records who moved it and when. The reason is stored readable, so keep personal details out of it.
-- **Approving** queues one `hash.added` webhook per fingerprint, all in one Redis command, before the decision is saved. If Redis is down the answer is `503 queue_unavailable` and the case stays `pending_review`: try again later. **Rejecting** queues nothing.
-- If the person withdraws an approved case, one `hash.removed` per fingerprint is queued, so platforms unblock it. Reviewers can't open cases that were never sent for review or were withdrawn (`409`).
+- **Approving** saves one `hash.added` webhook per fingerprint in the same database transaction as the decision (see "Webhook pipeline" below). If Redis is down the approval still counts, and the webhooks go out when it is back. **Rejecting** tells no platform.
+- If the person withdraws an approved case, one `hash.removed` per fingerprint is saved the same way, so platforms unblock it. Reviewers can't open cases that were never sent for review or were withdrawn (`409`).
 - There is one key for all reviewers, so `reviewer_id` is whatever the person typed. The audit log shows what each session did, but can't prove who was behind it. Personal reviewer accounts would.
 
 </details>
@@ -373,7 +374,7 @@ People can log the notices they sent to platforms themselves. Unseen doesn't sen
 | What | Deleted |
 |---|---|
 | Real cases opened but never submitted | the whole case, 30 days after it was opened |
-| Withdrawn and rejected cases | complaint, takedown tracker and fingerprints, 30 days after the case ended. The case row stays |
+| Withdrawn and rejected cases | complaint, takedown tracker and fingerprints (their copies in the webhook outbox too), 30 days after the case ended. The case row stays |
 | Cases waiting for review, approved cases, expired sandbox cases | nothing |
 | Audit log | nothing, ever |
 
@@ -395,9 +396,9 @@ cargo run -p unseen-api -- purge --execute   # deletes for good
 <details>
 <summary><b>Webhook pipeline and format</b></summary>
 
-1. `POST /api/hashes` saves the hash **and** queues a `hash.added` job in Redis, in one database transaction: if Redis is down, nothing is saved and the API answers `503`, so the platform never misses a case.
-2. `DELETE /api/hashes/{case_id}` does the same with a `hash.removed` job.
-3. The **worker** takes jobs out of Redis and POSTs them to the platform, signed with HMAC-SHA256.
+1. **Transactional outbox.** Whatever approves, withdraws or expires a case also writes one row per fingerprint to `outbox_events`, in the same PostgreSQL transaction. Both are saved or neither is, so no platform hears of a change that was rolled back. No request puts jobs in Redis.
+2. A **dispatcher** inside the API looks for new rows twice a second, moves them to the Redis queue in batches, and then marks them `dispatched_at`. Several API replicas can do this at once (`FOR UPDATE SKIP LOCKED`), and an event waits until all earlier ones of its case are in the queue. If Redis is down, or the process dies halfway, the rows stay and are sent again with the same `event_id`, so a platform may see a repeat but never a different event. `attempts` and `last_error` say what went wrong.
+3. The **worker** takes jobs out of Redis and POSTs them to the platform, signed with HMAC-SHA256. Before every try it drops a `hash.added` that a newer change to the case has overtaken (`event_version`), so a retry can't bring back a withdrawn image.
 4. If the platform answers 5xx, 408 or 429, or can't be reached, the worker waits and tries again: 1s, 2s, 4s, 8s, 16s (doubling, capped at 60s, plus up to 20% random jitter). After 6 tries, or on any other 4xx, the job goes to a **dead-letter** list for a person to inspect.
 5. The **mock platform** checks the signature, ignores webhooks it has already processed (same idempotency key), and keeps a blocklist. Its `/uploads/check` endpoint tells you whether a new upload's fingerprint is within 31 bits of a blocked one.
 
@@ -411,10 +412,10 @@ x-unseen-timestamp: 1765000000
 x-unseen-signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">
 idempotency-key: 9b2f...   (same on every retry of this event)
 
-{"id":"9b2f...","event":"hash.added","case_id":"5239...","hash":"<64 hex>","occurred_at":"2026-12-05T19:00:00Z"}
+{"id":"9b2f...","event":"hash.added","event_version":1,"case_id":"5239...","hash":"<64 hex>","occurred_at":"2026-12-05T19:00:00Z"}
 ```
 
-The receiver recomputes the HMAC with the shared `WEBHOOK_SECRET` and compares in constant time. The timestamp is signed too, and webhooks more than 5 minutes old are refused, so a captured request can't be replayed later. A duplicate gets `200 {"status":"duplicate"}` so the worker stops retrying, but is not applied twice. A late `hash.added` for a case that was already withdrawn is ignored, so retries arriving out of order can't re-block a withdrawn image.
+The receiver recomputes the HMAC with the shared `WEBHOOK_SECRET` and compares in constant time. The timestamp is signed too, and webhooks more than 5 minutes old are refused, so a captured request can't be replayed later. A duplicate gets `200 {"status":"duplicate"}` so the worker stops retrying, but is not applied twice. `event_version` goes up with every change to a case and is the same for all fingerprints of one change; a receiver should ignore a `hash.added` lower than the highest version it has seen for the case. The mock platform does it more simply: a late `hash.added` for a case that was already withdrawn is ignored, so retries arriving out of order can't re-block a withdrawn image.
 
 </details>
 
@@ -463,7 +464,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 ## Known limits (fine for a demo)
 
 - A job is removed from Redis when the worker starts sending it. If the worker process is killed mid-request, that one job is lost. A production version would use a "processing" list (`BLMOVE`) or Redis Streams with acknowledgements.
-- If Redis accepts the job but the database commit then fails, the platform receives a webhook for a case that doesn't exist. The transactional outbox pattern would close that gap.
+- An approved case's rows in `outbox_events` are kept, fingerprints included, as long as the case is. Those of withdrawn and rejected cases go with the 30-day deletion.
 - The worker sends webhooks to one platform (`PLATFORM_WEBHOOK_URL`).
 - Jobs on the dead-letter list keep their fingerprint until someone clears the list. The 30-day deletion only cleans PostgreSQL.
 - The mock platform keeps its blocklist in memory and reloads it from the API on start. That list holds only sandbox cases, so approved intake cases are missing from it after a restart. Webhook history (`seen` idempotency keys) is not reloaded.
@@ -487,6 +488,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 - [x] Phase 3, milestone 5: an encrypted tracker for sent notices, with each law's deadline and next step
 - [x] Phase 3, milestone 6: 30-day deletion with a dry run (off until switched on), and "Delete my details now"
 - [x] Phase 3, milestone 7: experimental video support, with keyframes picked and hashed on the device
+- [x] Phase 4, milestone 1: transactional outbox, so platforms only ever hear of committed changes
 
 </details>
 
