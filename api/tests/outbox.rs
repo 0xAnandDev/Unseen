@@ -267,6 +267,24 @@ async fn until_blocked(base: &str, mut expected: Vec<String>) {
     }
 }
 
+/// Wait for a running dispatcher to save what it has sent. It marks events only after Redis
+/// took them, so the platform can already have them while the last batch still counts as
+/// waiting.
+async fn until_all_marked(pool: &PgPool) {
+    let start = Instant::now();
+    loop {
+        let (total, waiting) = counts(pool).await;
+        if waiting == 0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "{waiting} of {total} events were never marked as dispatched"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // ---------- 1. nothing leaves a transaction that isn't committed ----------
 
 #[tokio::test]
@@ -354,8 +372,8 @@ async fn approvals_withdrawals_and_expiry_reach_a_flaky_platform() {
     until_blocked(&base, vec![kept]).await;
 
     // Everything was marked, and the website's timeline tells the story in order.
-    let (total, waiting) = counts(&state.pool).await;
-    assert_eq!((total, waiting), (11, 0));
+    until_all_marked(&state.pool).await;
+    assert_eq!(counts(&state.pool).await, (11, 0));
     let path = format!("/api/hashes/{dropped_id}/deliveries");
     let (_, body) = call(&router, send("GET", &path, ("x-test", ""), None)).await;
     let log = body["deliveries"].as_array().unwrap();
