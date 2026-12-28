@@ -1,5 +1,5 @@
 //! Unseen API: stores image fingerprints (never images), finds near-duplicates,
-//! and queues a job in Redis whenever a case is added or withdrawn.
+//! and tells platforms by webhook whenever a case is added or withdrawn (see `outbox.rs`).
 //!
 //! This file builds the app; `main.rs` only reads settings and starts it.
 //! Splitting it this way lets the integration tests in `tests/` run the real app.
@@ -17,6 +17,7 @@ pub mod intake;
 pub mod limits;
 pub mod ncrp;
 pub mod openapi;
+pub mod outbox;
 pub mod reports;
 pub mod retention;
 pub mod review;
@@ -40,13 +41,11 @@ use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
-use unseen_common::delivery_log::{DeliveryLogEntry, Stage};
-use unseen_common::job::Job;
 use unseen_common::queue::Queue;
 use uuid::Uuid;
 
 use crate::audit::Actor;
-use crate::cases::{CaseStatus, Transitioned};
+use crate::cases::CaseStatus;
 use crate::crypto::{ComplaintKey, check_distinct};
 use crate::error::{ApiError, ErrorCode, error_response};
 use crate::limits::RateLimits;
@@ -293,7 +292,7 @@ fn spawn_every_minute(task: impl Fn() + Send + 'static) {
     });
 }
 
-/// Expire sandbox (demo) cases created before `cutoff`, queueing a `hash.removed`
+/// Expire sandbox (demo) cases created before `cutoff`, with a `hash.removed`
 /// webhook for each so the platform unblocks them too. Keeps the public demo from
 /// filling up. The case rows stay, marked `expired`.
 /// Returns how many expired (at most 500 per call).
@@ -317,37 +316,8 @@ pub async fn expire_cases_before(
     .await?;
     let actor = Actor::system();
     for case_id in &due {
-        let moved = cases::transition(&mut tx, *case_id, None, CaseStatus::Expired, &actor).await?;
-        queue_platform_event(state, *case_id, &moved).await?;
+        cases::transition(&mut tx, *case_id, None, CaseStatus::Expired, &actor).await?;
     }
     tx.commit().await?;
     Ok(due.len())
-}
-
-/// Queue the webhooks a state change calls for, one per fingerprint: all of them or none.
-/// Call before committing, so the change is undone if Redis can't take the jobs.
-pub async fn queue_platform_event(
-    state: &AppState,
-    case_id: Uuid,
-    moved: &Transitioned,
-) -> Result<(), ApiError> {
-    let Some(event) = moved.event else {
-        return Ok(());
-    };
-    // Written before the jobs, so "queued" always comes first in the history.
-    for _ in &moved.hashes {
-        let entry = DeliveryLogEntry::new(event, Stage::Queued, 0);
-        if let Err(e) = state.queue.log_delivery(case_id, &entry).await {
-            tracing::warn!(%case_id, error = %e, "could not record delivery history");
-            break; // Redis isn't answering: don't wait for it once per fingerprint.
-        }
-    }
-    let jobs: Vec<Job> = moved
-        .hashes
-        .iter()
-        .map(|hash| Job::new(event, case_id, hash))
-        .collect();
-    // In one command: a case must never be left with only some of its fingerprints queued.
-    state.queue.push_all(&jobs).await?;
-    Ok(())
 }

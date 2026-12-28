@@ -6,7 +6,7 @@ use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
-    expire_cases_before, retention,
+    expire_cases_before, outbox, retention,
 };
 use unseen_common::queue::Queue;
 
@@ -73,6 +73,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.web.allowed_origins.is_empty() {
         tracing::info!("ALLOWED_ORIGINS is empty: browsers on other sites can't call this API");
     }
+
+    // Moves committed webhooks from the database to Redis, for the worker to deliver.
+    tokio::spawn(outbox::run(state.pool.clone(), state.queue.clone()));
 
     // A public demo expires old sandbox cases (and unblocks them) after CASE_TTL_HOURS.
     if let Some(hours) = state.cases.sandbox_ttl_hours {

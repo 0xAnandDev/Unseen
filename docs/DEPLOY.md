@@ -221,6 +221,7 @@ The job only cleans PostgreSQL. A webhook that failed for good stays in the Redi
 |---|---|
 | Website says **API not reachable** | `VITE_API_URL` wrong (redeploy the site after fixing), or `ALLOWED_ORIGINS` doesn't exactly match the Pages address |
 | `/health` fails | `DATABASE_URL` or `REDIS_URL` not set on `api`, or Postgres/Redis still starting |
+| Timeline stays empty after a photo was protected | The API can't hand webhooks to Redis. Its log says `webhooks are waiting in the outbox` with the reason; they go out by themselves once Redis answers. To see them: `SELECT event_type, attempts, last_error FROM outbox_events WHERE dispatched_at IS NULL;` |
 | Timeline stuck on "queued" | `worker` not running, or its `REDIS_URL` differs from the API's |
 | Timeline shows `HTTP 401` failures | `WEBHOOK_SECRET` differs between `worker` and `mock-platform` |
 | Timeline shows `could not reach the platform: builder error` | `PLATFORM_WEBHOOK_URL` on `worker` isn't a valid address. Usually the `${{...RAILWAY_PRIVATE_DOMAIN}}` part came out empty because the service name in it doesn't match. See the hostname note in step 2 |

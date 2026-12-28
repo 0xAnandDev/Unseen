@@ -10,9 +10,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use unseen_common::delivery_log::{DeliveryLogEntry, Stage};
+use unseen_common::delivery_log::DeliveryLogEntry;
 use unseen_common::hash::{DEFAULT_MAX_DISTANCE, MAX_DISTANCE, normalize_hash};
-use unseen_common::job::{Event, Job};
+use unseen_common::job::Event;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use crate::cases::{self, CaseStatus};
 use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ErrorBody};
 use crate::extract::{Json as Body, Path};
-use crate::{AppState, audit, queue_platform_event};
+use crate::{AppState, audit, outbox};
 
 /// How many matches a search returns at most.
 const SEARCH_LIMIT: i64 = 10;
@@ -86,7 +86,6 @@ pub struct Submitted {
     responses(
         (status = 201, description = "Saved. The secret key is shown only this once", body = Submitted),
         (status = 400, description = "Not a 64-character hex hash", body = ErrorBody),
-        (status = 503, description = "The platform notification could not be queued; nothing was saved", body = ErrorBody),
     )
 )]
 pub async fn submit_hash(
@@ -99,9 +98,8 @@ pub async fn submit_hash(
     let case_id = Uuid::new_v4();
     let secret_key = new_secret_key();
 
-    // A transaction: the rows are only really saved at `commit()`. If queueing the
-    // job fails first, the transaction is dropped and the inserts are undone, so we
-    // never keep a case the platform was never told about.
+    // A transaction: the rows are only really saved at `commit()`. The webhook is one of
+    // them, so we never keep a case the platform isn't told about, or the other way round.
     let mut tx = state.pool.begin().await?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
         r#"
@@ -131,12 +129,7 @@ pub async fn submit_hash(
     )
     .await?;
 
-    // Written before the job, so "queued" always comes first in the history.
-    note_queued(&state, case_id, Event::HashAdded).await;
-    state
-        .queue
-        .push(&Job::new(Event::HashAdded, case_id, &hash))
-        .await?;
+    outbox::record(&mut tx, case_id, Event::HashAdded, &[hash]).await?;
     tx.commit().await?;
 
     tracing::info!(%case_id, "new sandbox case submitted");
@@ -245,7 +238,6 @@ pub async fn search_hash(
         (status = 204, description = "Withdrawn; a `hash.removed` webhook is queued"),
         (status = 400, description = "Missing `x-secret-key` header or malformed case ID", body = ErrorBody),
         (status = 404, description = "No such active case, or wrong secret key (same answer)", body = ErrorBody),
-        (status = 503, description = "The platform notification could not be queued; nothing changed", body = ErrorBody),
     )
 )]
 pub async fn withdraw_hash(
@@ -259,7 +251,6 @@ pub async fn withdraw_hash(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| ApiError::BadRequest("missing x-secret-key header".into()))?;
 
-    // Same idea as submit: the change only sticks if the job was queued.
     let mut tx = state.pool.begin().await?;
     let found: Option<Uuid> = sqlx::query_scalar(
         r#"
@@ -278,7 +269,7 @@ pub async fn withdraw_hash(
             "case not found or wrong secret key".into(),
         ));
     }
-    let moved = cases::transition(
+    cases::transition(
         &mut tx,
         case_id,
         Some(CaseStatus::Approved),
@@ -286,7 +277,6 @@ pub async fn withdraw_hash(
         &ip.victim(&state),
     )
     .await?;
-    queue_platform_event(&state, case_id, &moved).await?;
     tx.commit().await?;
 
     tracing::info!(%case_id, "sandbox case withdrawn");
@@ -296,6 +286,7 @@ pub async fn withdraw_hash(
 // ---------- GET /api/hashes/{case_id}/deliveries ----------
 
 /// What happened to this case's webhooks so far: queued, each try, delivered.
+/// A change shows up as queued within about a second.
 /// Case IDs are random UUIDs and the history holds no fingerprint or key,
 /// so knowing the case ID is enough to read it. Kept for 24 hours.
 #[utoipa::path(
@@ -471,14 +462,6 @@ async fn hide_intake_match(state: &AppState, answer: &mut Value) -> Result<(), A
         answer["distance"] = Value::Null;
     }
     Ok(())
-}
-
-/// Start a case's delivery history with "queued". Only for display, so a failure is just logged.
-async fn note_queued(state: &AppState, case_id: Uuid, event: Event) {
-    let entry = DeliveryLogEntry::new(event, Stage::Queued, 0);
-    if let Err(e) = state.queue.log_delivery(case_id, &entry).await {
-        tracing::warn!(%case_id, error = %e, "could not record delivery history");
-    }
 }
 
 /// 32 random bytes from the OS's secure random source, as 64 hex characters.

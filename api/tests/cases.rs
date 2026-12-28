@@ -4,6 +4,8 @@
 //! Needs Postgres and Redis, like `tests/api.rs`: `docker compose up -d db redis`,
 //! then `cargo test -- --include-ignored`.
 
+mod support;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,6 +18,7 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use support::{events, random_hash};
 use tower::ServiceExt;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app,
@@ -23,7 +26,6 @@ use unseen_api::{
     auth::lock_duration,
     cases::{self, CaseStatus},
     crypto::ComplaintKey,
-    queue_platform_event,
     session::{self, CaseJwtKey, SCOPE_READ},
 };
 use unseen_common::{
@@ -40,16 +42,13 @@ async fn database_url() -> String {
 }
 
 async fn state_with(cases: CaseSettings, web: WebSettings) -> (AppState, Queue) {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(&database_url().await)
-        .await
-        .expect("Postgres must be running");
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    let redis = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".into());
-    let queue = Queue::connect(&redis, &format!("unseen-test-{}", Uuid::new_v4()))
-        .await
-        .expect("Redis must be running");
+    let pool = support::shared_pool(4).await;
+    let queue = Queue::connect(
+        &support::redis_url(),
+        &format!("unseen-test-{}", Uuid::new_v4()),
+    )
+    .await
+    .expect("Redis must be running");
     let state = AppState {
         pool,
         queue: queue.clone(),
@@ -135,10 +134,6 @@ fn with_token(method: &str, path: &str, token: &str) -> Request<Body> {
         .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap()
-}
-
-fn random_hash() -> String {
-    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// What /intake sends.
@@ -402,7 +397,7 @@ async fn the_audit_log_keeps_an_ip_hmac_never_the_ip() {
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
-async fn opening_an_intake_case_queues_nothing() {
+async fn opening_an_intake_case_tells_no_platform() {
     let (state, router, queue) = setup().await;
     let created = open_case(&router, &[random_hash(), random_hash()]).await;
 
@@ -760,7 +755,7 @@ async fn withdrawing_before_approval_tells_no_platform() {
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
 async fn withdrawing_an_approved_case_unblocks_every_hash() {
-    let (state, router, queue) = setup().await;
+    let (state, router, _) = setup().await;
     let hashes = [random_hash(), random_hash()];
     let created = open_case(&router, &hashes).await;
     let case_id: Uuid = created["case_id"].as_str().unwrap().parse().unwrap();
@@ -786,28 +781,21 @@ async fn withdrawing_an_approved_case_unblocks_every_hash() {
     .unwrap();
     assert_eq!(moved.event, Some(Event::HashAdded));
     assert_eq!(moved.hashes.len(), 2);
-    queue_platform_event(&state, case_id, &moved).await.unwrap();
     tx.commit().await.unwrap();
-    for _ in 0..2 {
-        assert_eq!(
-            queue.pop().await.unwrap().unwrap().payload.event,
-            Event::HashAdded
-        );
-    }
 
     let (status, _) = call(&router, with_token("POST", "/api/cases/me/withdraw", &tok)).await;
     assert_eq!(status, StatusCode::OK);
-    let mut removed = Vec::new();
-    while let Some(job) = queue.pop().await.unwrap() {
-        assert_eq!(job.payload.event, Event::HashRemoved);
-        assert_eq!(job.payload.case_id, case_id);
-        removed.push(job.payload.hash);
-    }
-    removed.sort();
-    let mut expected = hashes.to_vec();
-    expected.sort();
-    assert_eq!(removed, expected, "one hash.removed per fingerprint");
-    queue.clear().await.unwrap();
+    let [a, b] = hashes;
+    assert_eq!(
+        events(&state.pool, case_id).await,
+        [
+            (Event::HashAdded, 1, a.clone()),
+            (Event::HashAdded, 1, b.clone()),
+            (Event::HashRemoved, 2, a),
+            (Event::HashRemoved, 2, b),
+        ],
+        "one per fingerprint, and one version per change"
+    );
 }
 
 #[tokio::test]

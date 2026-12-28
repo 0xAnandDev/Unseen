@@ -24,7 +24,7 @@ use crate::error::{ApiError, ErrorBody};
 use crate::extract::Json as Body;
 use crate::review::RejectionCode;
 use crate::session::{self, CaseSession, SCOPE_READ, SCOPE_WRITE};
-use crate::{AppState, audit, queue_platform_event};
+use crate::{AppState, audit};
 
 /// Attestation wordings the API accepts. The website shows the text for one of these
 /// and sends its version back, so we know exactly what the person agreed to.
@@ -400,7 +400,6 @@ pub async fn submit_case(
         (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
         (status = 403, description = "The session lacks `case:write` (`insufficient_scope`)", body = ErrorBody),
         (status = 409, description = "The case is already final", body = ErrorBody),
-        (status = 503, description = "The platform notification could not be queued; nothing changed", body = ErrorBody),
     )
 )]
 pub async fn withdraw_case(
@@ -419,7 +418,6 @@ pub async fn withdraw_case(
         &ip.victim(&state),
     )
     .await?;
-    queue_platform_event(&state, case_id, &moved).await?;
     tx.commit().await?;
     tracing::info!(%case_id, from = moved.from.as_str(), "intake case withdrawn");
     Ok(Json(load_view(&state, case_id).await?))

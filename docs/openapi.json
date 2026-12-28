@@ -95,16 +95,6 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
-          },
-          "503": {
-            "description": "The platform notification could not be queued; nothing was saved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           }
         },
         "x-rate-limit-tier": {
@@ -211,16 +201,6 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
-          },
-          "503": {
-            "description": "The platform notification could not be queued; nothing changed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           }
         },
         "security": [
@@ -240,7 +220,7 @@
         "tags": [
           "sandbox"
         ],
-        "summary": "What happened to this case's webhooks so far: queued, each try, delivered.\nCase IDs are random UUIDs and the history holds no fingerprint or key,\nso knowing the case ID is enough to read it. Kept for 24 hours.",
+        "summary": "What happened to this case's webhooks so far: queued, each try, delivered.\nA change shows up as queued within about a second.\nCase IDs are random UUIDs and the history holds no fingerprint or key,\nso knowing the case ID is enough to read it. Kept for 24 hours.",
         "operationId": "deliveries",
         "parameters": [
           {
@@ -745,16 +725,6 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
-          },
-          "503": {
-            "description": "The platform notification could not be queued; nothing changed",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           }
         },
         "security": [
@@ -1688,16 +1658,6 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
-          },
-          "503": {
-            "description": "The platform notifications could not be queued; the case is still `pending_review`",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
           }
         },
         "security": [
@@ -2251,7 +2211,7 @@
           },
           "webhooks_queued": {
             "type": "integer",
-            "description": "`hash.added` webhooks queued: one per fingerprint when approved, 0 when rejected.",
+            "description": "`hash.added` webhooks saved with the decision, to be sent within moments: one per\nfingerprint when approved, 0 when rejected.",
             "minimum": 0
           }
         }

@@ -63,7 +63,7 @@ pub enum ErrorCode {
     Internal,
     /// 503: a service this endpoint needs is missing or not answering.
     Unavailable,
-    /// 503: the platform notification could not be queued. Nothing was saved; try again.
+    /// 503: the queue (Redis) is not answering. Saved changes are kept and sent later.
     QueueUnavailable,
 }
 
@@ -126,7 +126,7 @@ pub enum ApiError {
 
     /// Redis is unreachable, so the platform can't be told (HTTP 503).
     /// Nothing is saved in this case, so it is safe to simply try again.
-    #[error("could not queue the platform notification, please try again")]
+    #[error("the queue is not answering, please try again")]
     Queue(#[from] QueueError),
 }
 
