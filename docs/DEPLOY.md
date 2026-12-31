@@ -113,6 +113,7 @@ REDIS_URL=${{Redis.REDIS_URL}}
 WEBHOOK_SECRET=${{shared.WEBHOOK_SECRET}}
 PLATFORM_WEBHOOK_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000/webhooks/unseen
 ```
+Optional tuning: `WORKER_LEASE_MS` (default `30000`, minimum `20000` so leases always exceed the 10 s HTTP timeout) and `WORKER_REAP_INTERVAL_MS` (default `5000`). In-flight jobs live in `unseen:processing` with lease expiries in `unseen:leases`; expired leases are re-queued on startup and every reap interval.
 
 ### `mock-platform`
 
