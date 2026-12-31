@@ -14,6 +14,7 @@ use std::{
 };
 
 use axum::{Router, http::StatusCode, routing::post};
+use chrono::Utc;
 use mock_platform::Config as PlatformConfig;
 use unseen_common::{
     job::{Event, Job},
@@ -135,13 +136,14 @@ async fn test_queue() -> Queue {
         .expect("Redis must be running: docker compose up -d")
 }
 
-/// Run the worker until the queue and retry set are empty (or 10 seconds pass).
+/// Run the worker until the queue, processing list, and retry set are empty (or 10 seconds pass).
 async fn drain(worker: &Worker) -> QueueSizes {
     let start = Instant::now();
     loop {
         if !worker.tick().await.unwrap() {
             let sizes = worker.queue.sizes().await.unwrap();
-            if sizes.pending == 0 && sizes.retry == 0 {
+            let in_flight = worker.queue.processing_len().await.unwrap();
+            if sizes.pending == 0 && sizes.retry == 0 && in_flight == 0 {
                 return sizes;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -273,4 +275,147 @@ async fn pipeline_end_to_end_with_a_flaky_platform() {
         .unwrap();
     assert_eq!(stats["accepted"], 5);
     worker.queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn pipeline_recovers_expired_in_flight_job_and_preserves_fresh_lease() {
+    let platform = mock_platform::app(PlatformConfig {
+        secret: SECRET.to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let base = serve(platform).await;
+    let queue = test_queue().await;
+
+    // Simulate a crashed worker leaving an expired job in `processing`, and a healthy worker
+    // holding a fresh non-expired lease.
+    let expired_job = Job::new(Event::HashAdded, Uuid::new_v4(), HASH);
+    let fresh_job = Job::new(Event::HashAdded, Uuid::new_v4(), HASH);
+    let now_ms = Utc::now().timestamp_millis();
+
+    queue.push(&expired_job).await.unwrap();
+    let _expired = queue.claim(now_ms - 1_000).await.unwrap().unwrap();
+    queue.push(&fresh_job).await.unwrap();
+    let fresh = queue.claim(now_ms + 60_000).await.unwrap().unwrap();
+
+    assert_eq!(queue.sizes().await.unwrap().pending, 0);
+    assert_eq!(queue.processing_len().await.unwrap(), 2);
+
+    let worker = Worker::new(queue.clone(), config(format!("{base}/webhooks/unseen")))
+        .with_reap_interval(Duration::from_millis(25));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    let client = reqwest::Client::new();
+    let start = Instant::now();
+    let list: serde_json::Value = loop {
+        let list: serde_json::Value = client
+            .get(format!("{base}/blocklist"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !list.as_array().unwrap().is_empty() {
+            break list;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expired in-flight job was not recovered and delivered"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    // Give the periodic reaper several extra ticks to prove the fresh lease stays untouched.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+
+    let list_after: serde_json::Value = client
+        .get(format!("{base}/blocklist"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list_after.as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_after[0]["case_id"],
+        expired_job.payload.case_id.to_string()
+    );
+    assert_eq!(queue.processing_len().await.unwrap(), 1);
+    let stats: serde_json::Value = client
+        .get(format!("{base}/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["accepted"], 1);
+
+    // The healthy worker's fresh lease is still owned by it.
+    assert!(queue.ack(&fresh).await.unwrap());
+    assert_eq!(queue.processing_len().await.unwrap(), 0);
+    assert_eq!(queue.sizes().await.unwrap().dead, 0);
+    queue.clear().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Redis: docker compose up -d, then cargo test -- --ignored"]
+async fn pipeline_periodic_reaper_recovers_job_expiring_after_startup() {
+    let platform = mock_platform::app(PlatformConfig {
+        secret: SECRET.to_vec(),
+        failure_rate: 0.0,
+        tolerance_secs: 300,
+    });
+    let base = serve(platform).await;
+    let queue = test_queue().await;
+
+    let job = Job::new(Event::HashAdded, Uuid::new_v4(), HASH);
+    queue.push(&job).await.unwrap();
+    let _claimed = queue
+        .claim(Utc::now().timestamp_millis() + 150)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let worker = Worker::new(queue.clone(), config(format!("{base}/webhooks/unseen")))
+        .with_reap_interval(Duration::from_millis(25));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(async move { worker.run(stop_rx).await });
+
+    let client = reqwest::Client::new();
+    let start = Instant::now();
+    let list: serde_json::Value = loop {
+        let list: serde_json::Value = client
+            .get(format!("{base}/blocklist"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !list.as_array().unwrap().is_empty() {
+            break list;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "job expiring after startup was not recovered by the periodic reaper"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap();
+
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["case_id"], job.payload.case_id.to_string());
+    assert_eq!(queue.processing_len().await.unwrap(), 0);
+    assert_eq!(queue.sizes().await.unwrap().dead, 0);
+    queue.clear().await.unwrap();
 }
