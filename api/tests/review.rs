@@ -22,16 +22,17 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, audit,
-    crypto::ComplaintKey,
-    reviewer::{self, ReviewerApiKey, ReviewerJwtKey, SCOPE_READ},
+    crypto::{ComplaintKey, Purpose},
+    reviewer::{self, ReviewerJwtKey, ReviewerRole, SCOPE_READ},
     session,
 };
 use unseen_common::{job::Event, queue::Queue};
 use uuid::Uuid;
 
 /// Only for these tests.
-const REVIEWER_KEY: &str = "5b1f0c9e7a3d42688f10b2c4d6e8fa0b1c3d5e7f90a2b4c6d8eaf0c2e4061728";
+const TEST_PASSWORD: &str = "correct-horse-battery-staple";
 const QUEUE: &str = "/api/review/cases";
+const AUDIT: &str = "/api/review/audit";
 
 async fn state_with(demo: DemoLinks) -> AppState {
     let pool = support::shared_pool(4).await;
@@ -50,12 +51,48 @@ async fn state_with(demo: DemoLinks) -> AppState {
             audit_ip_key: Some(b"test-audit-key".to_vec()),
             ..Default::default()
         },
-        auth: AuthSettings {
-            reviewer_api_key: ReviewerApiKey::from_hex(REVIEWER_KEY).unwrap(),
-            ..AuthSettings::random()
-        },
+        auth: AuthSettings::random(),
         complaint_key: ComplaintKey::generate(),
     }
+}
+
+/// Insert a reviewer row (unique username per test unless specified) and return `(id, username)`.
+async fn create_reviewer(
+    state: &AppState,
+    prefix: &str,
+    role: ReviewerRole,
+    totp_secret: Option<&[u8]>,
+) -> (Uuid, String) {
+    let id = Uuid::new_v4();
+    let username = format!("{prefix}.{}", &id.simple().to_string()[..10]);
+    let hash = reviewer::hash_password(TEST_PASSWORD).unwrap();
+    let sealed = totp_secret.map(|raw| {
+        state
+            .complaint_key
+            .seal(Purpose::ReviewerTotp, id, raw)
+            .unwrap()
+    });
+    sqlx::query(
+        r#"
+        INSERT INTO reviewers
+            (id, username, display_name, role, password_hash,
+             totp_secret_enc, totp_nonce, totp_key_version, totp_enabled)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "#,
+    )
+    .bind(id)
+    .bind(&username)
+    .bind(format!("Reviewer {username}"))
+    .bind(role.as_str())
+    .bind(hash)
+    .bind(sealed.as_ref().map(|s| s.ciphertext.as_slice()))
+    .bind(sealed.as_ref().map(|s| s.nonce.as_slice()))
+    .bind(sealed.as_ref().map(|s| s.key_version))
+    .bind(totp_secret.is_some())
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    (id, username)
 }
 
 async fn setup() -> (AppState, Router) {
@@ -91,8 +128,17 @@ fn request(method: &str, path: &str, token: Option<&str>, body: Option<Value>) -
     .unwrap()
 }
 
-async fn sign_in(app: &Router, id: &str, key: &str) -> (StatusCode, HeaderMap, Value) {
-    let body = json!({ "reviewer_id": id, "reviewer_key": key });
+async fn sign_in(
+    app: &Router,
+    username: &str,
+    password: &str,
+    totp_code: Option<&str>,
+) -> (StatusCode, HeaderMap, Value) {
+    let body = json!({
+        "username": username,
+        "password": password,
+        "totp_code": totp_code,
+    });
     call(
         app,
         request("POST", "/api/auth/reviewer-session", None, Some(body)),
@@ -100,10 +146,21 @@ async fn sign_in(app: &Router, id: &str, key: &str) -> (StatusCode, HeaderMap, V
     .await
 }
 
-async fn reviewer(app: &Router, id: &str) -> String {
-    let (status, _, body) = sign_in(app, id, REVIEWER_KEY).await;
+async fn reviewer_as(
+    state: &AppState,
+    app: &Router,
+    prefix: &str,
+    role: ReviewerRole,
+) -> (Uuid, String, String) {
+    let (id, username) = create_reviewer(state, prefix, role, None).await;
+    let (status, _, body) = sign_in(app, &username, TEST_PASSWORD, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    body["access_token"].as_str().unwrap().to_string()
+    let token = body["access_token"].as_str().unwrap().to_string();
+    (id, username, token)
+}
+
+async fn reviewer(state: &AppState, app: &Router, prefix: &str) -> (Uuid, String, String) {
+    reviewer_as(state, app, prefix, ReviewerRole::Reviewer).await
 }
 
 async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, HeaderMap, Value) {
@@ -133,8 +190,8 @@ struct Case {
     hashes: Vec<String>,
 }
 
-/// An intake case that is still `submitted`.
-async fn open_case(app: &Router, hash_count: usize) -> Case {
+/// An intake case that is still `submitted` (`active_threat: false` unless set otherwise).
+async fn open_case_with_threat(app: &Router, hash_count: usize, active_threat: bool) -> Case {
     let hashes: Vec<String> = (0..hash_count).map(|_| random_hash()).collect();
     let body = json!({
         "attestation": {
@@ -143,7 +200,7 @@ async fn open_case(app: &Router, hash_count: usize) -> Case {
             "is_over_18_when_taken": true,
             "content_is_intimate": true,
             "shared_without_consent": true,
-            "active_threat": true,
+            "active_threat": active_threat,
             "good_faith": true,
         },
         "hashes": hashes,
@@ -165,6 +222,16 @@ async fn open_case(app: &Router, hash_count: usize) -> Case {
         token: s["access_token"].as_str().unwrap().to_string(),
         hashes,
     }
+}
+
+async fn open_case(app: &Router, hash_count: usize) -> Case {
+    open_case_with_threat(app, hash_count, false).await
+}
+
+async fn pending_case_with_threat(app: &Router, hash_count: usize, active_threat: bool) -> Case {
+    let case = open_case_with_threat(app, hash_count, active_threat).await;
+    as_victim(app, &case, "POST", "/api/cases/me/submit", None).await;
+    case
 }
 
 async fn as_victim(app: &Router, case: &Case, method: &str, path: &str, body: Option<Value>) {
@@ -221,58 +288,136 @@ fn webhooks_for(event: Event, version: i64, case: &Case) -> Vec<(Event, i64, Str
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
-async fn the_reviewer_key_gives_a_15_minute_session() {
+async fn individual_credentials_give_a_15_minute_session() {
     let (state, router) = setup().await;
-    let id = format!("Asha.{}", Uuid::new_v4().simple());
-    let (status, headers, body) = sign_in(&router, &id, REVIEWER_KEY).await;
+    let (id, username) = create_reviewer(&state, "asha", ReviewerRole::SeniorReviewer, None).await;
+    let (status, headers, body) =
+        sign_in(&router, &username.to_uppercase(), TEST_PASSWORD, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body["token_type"], "Bearer");
     assert_eq!(body["expires_in"], 900);
-    let id = id.to_lowercase();
-    assert_eq!(body["reviewer_id"], id);
+    assert_eq!(body["reviewer_id"], id.to_string());
+    assert_eq!(body["username"], username);
+    assert_eq!(body["role"], "senior_reviewer");
 
     let token = body["access_token"].as_str().unwrap();
     let now = Utc::now().timestamp();
     let claims = reviewer::verify(&state.auth.reviewer_jwt_key, token, now).unwrap();
     assert_eq!(claims.aud, "unseen-reviewer");
-    assert_eq!(claims.sub, id);
-    assert_eq!(claims.scope, ["review:read", "review:write"]);
+    assert_eq!(claims.sub, id.to_string());
+    assert_eq!(claims.username, username);
+    assert_eq!(claims.role, ReviewerRole::SeniorReviewer);
+    assert_eq!(claims.ver, 1);
+    assert_eq!(
+        claims.scope,
+        [
+            "review:read",
+            "review:write",
+            "review:approve_second",
+            "review:audit"
+        ]
+    );
     assert_eq!(claims.exp - claims.iat, 900);
 
     let (action, details): (String, Value) =
         sqlx::query_as("SELECT action, details FROM audit_logs WHERE actor_id = $1")
-            .bind(&id)
+            .bind(&username)
             .fetch_one(&state.pool)
             .await
             .unwrap();
     assert_eq!(action, "reviewer.session_started");
     assert_eq!(details["jti"], claims.jti.to_string());
-    assert!(!details.to_string().contains(REVIEWER_KEY));
+    assert!(!details.to_string().contains(TEST_PASSWORD));
 }
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
-async fn a_wrong_key_or_name_is_refused() {
-    let (_, router) = setup().await;
-    let other = "a7".repeat(31) + "b8";
-    for (id, key) in [("asha", other.as_str()), ("asha", ""), ("not ok!", "short")] {
-        let (status, _, body) = sign_in(&router, id, key).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{id} {body}");
+async fn unknown_user_wrong_password_and_suspended_share_401_and_lockout_doubles() {
+    let (state, router) = setup().await;
+    let (id, username) = create_reviewer(&state, "lock", ReviewerRole::Reviewer, None).await;
+    let (_, suspended) = create_reviewer(&state, "susp", ReviewerRole::Reviewer, None).await;
+    sqlx::query(
+        "UPDATE reviewers SET status = 'suspended', disabled_at = now() WHERE username = $1",
+    )
+    .bind(&suspended)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    for (u, p) in [
+        ("nobody.exists", TEST_PASSWORD),
+        (username.as_str(), "wrong-password-123"),
+        (suspended.as_str(), TEST_PASSWORD),
+        ("bad name!", TEST_PASSWORD),
+    ] {
+        let (status, _, body) = sign_in(&router, u, p, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{u}: {body}");
         assert_eq!(body["code"], "unauthorized");
-        assert!(body["access_token"].is_null());
+        assert_eq!(body["error"], "wrong username or password");
     }
-    for id in ["", "two words", &"x".repeat(65)] {
-        let (status, _, body) = sign_in(&router, id, REVIEWER_KEY).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{id} {body}");
+
+    // `username` already has 1 failure above; 4 more trigger the 15-minute lock.
+    for _ in 0..3 {
+        let (status, _, _) = sign_in(&router, &username, "wrong-password-123", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+    let (status, headers, body) = sign_in(&router, &username, "wrong-password-123", None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "account_locked");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+
+    // Even the right password is refused while locked.
+    let (status, _, body) = sign_in(&router, &username, TEST_PASSWORD, None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "account_locked");
+
+    let locked_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_logs WHERE action = 'reviewer.locked' AND details->>'reviewer_id' = $1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(locked_rows, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn totp_mfa_requires_code_and_rejects_replay() {
+    let (state, router) = setup().await;
+    let (raw, _, _) = reviewer::generate_totp("mfa-user").unwrap();
+    let (_, username) = create_reviewer(&state, "mfa", ReviewerRole::Reviewer, Some(&raw)).await;
+    let totp = reviewer::build_totp(&raw, &username).unwrap();
+
+    // Missing code returns mfa_required and does not burn a lockout attempt.
+    for _ in 0..6 {
+        let (status, _, body) = sign_in(&router, &username, TEST_PASSWORD, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "mfa_required");
+    }
+
+    // Valid code succeeds.
+    let code = totp.generate_current().to_string();
+    let (status, _, body) = sign_in(&router, &username, TEST_PASSWORD, Some(&code)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Replaying the same code in the same time step is rejected.
+    let (status, _, body) = sign_in(&router, &username, TEST_PASSWORD, Some(&code)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "unauthorized");
+
+    // Wrong code is rejected as well.
+    let (status, _, body) = sign_in(&router, &username, TEST_PASSWORD, Some("000000")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "unauthorized");
 }
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
 async fn reviewer_sign_in_is_limited_to_5_a_minute_per_address() {
     let (_, router) = setup().await;
-    let body = json!({ "reviewer_id": "asha", "reviewer_key": "wrong" });
+    let body = json!({ "username": "asha", "password": "wrong-password-123" });
     let mut statuses = Vec::new();
     for _ in 0..6 {
         let mut req = request(
@@ -289,6 +434,29 @@ async fn reviewer_sign_in_is_limited_to_5_a_minute_per_address() {
     assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
 }
 
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn live_sessions_are_revoked_immediately_on_suspend_reset_or_role_change() {
+    let (state, router) = setup().await;
+    for change in [
+        "UPDATE reviewers SET status = 'suspended', disabled_at = now(), token_version = token_version + 1 WHERE id = $1",
+        "UPDATE reviewers SET token_version = token_version + 1 WHERE id = $1",
+        "UPDATE reviewers SET role = 'auditor', token_version = token_version + 1 WHERE id = $1",
+    ] {
+        let (id, _, token) = reviewer(&state, &router, "rev").await;
+        let (status, _, _) = get(&router, &token, QUEUE).await;
+        assert_eq!(status, StatusCode::OK);
+        sqlx::query(change)
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (status, _, body) = get(&router, &token, QUEUE).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["code"], "invalid_token");
+    }
+}
+
 // ---------- isolation ----------
 
 #[tokio::test]
@@ -296,21 +464,21 @@ async fn reviewer_sign_in_is_limited_to_5_a_minute_per_address() {
 async fn review_routes_refuse_everything_but_a_reviewer_session() {
     let (state, router) = setup().await;
     let case = pending_case(&router, 1).await;
+    let (rev_id, rev_name) = create_reviewer(&state, "asha", ReviewerRole::Reviewer, None).await;
     let key = &state.auth.reviewer_jwt_key;
     let now = Utc::now().timestamp();
-    let claims = reviewer::new_claims("asha", now);
+    let claims = reviewer::new_claims(rev_id, &rev_name, ReviewerRole::Reviewer, 1, now);
     let mut wrong_audience = claims.clone();
     wrong_audience.aud = session::AUDIENCE.into();
     let tokens = [
         None,
         Some(case.token.clone()), // a real victim session
         Some("junk".into()),
-        Some(REVIEWER_KEY.into()), // the key itself is not a token
         Some(reviewer::sign(&ReviewerJwtKey::generate(), &claims)),
         Some(reviewer::sign(key, &wrong_audience)),
         Some(reviewer::sign(
             key,
-            &reviewer::new_claims("asha", now - 900),
+            &reviewer::new_claims(rev_id, &rev_name, ReviewerRole::Reviewer, 1, now - 900),
         )),
     ];
     let one = format!("{QUEUE}/{}", case.number);
@@ -320,6 +488,7 @@ async fn review_routes_refuse_everything_but_a_reviewer_session() {
             ("GET", QUEUE, None),
             ("GET", one.as_str(), None),
             ("POST", decision.as_str(), Some(approve())),
+            ("GET", AUDIT, None),
         ] {
             let (status, headers, body) =
                 call(&router, request(method, path, token.as_deref(), body)).await;
@@ -335,8 +504,8 @@ async fn review_routes_refuse_everything_but_a_reviewer_session() {
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
 async fn case_routes_refuse_a_reviewer_session() {
-    let (_, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (state, router) = setup().await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     for (method, path) in [
         ("GET", "/api/cases/me"),
         ("GET", "/api/cases/me/status"),
@@ -354,23 +523,156 @@ async fn case_routes_refuse_a_reviewer_session() {
 
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
-async fn a_read_only_reviewer_can_look_but_not_decide() {
+async fn rbac_enforces_reviewer_senior_reviewer_and_auditor_boundaries() {
     let (state, router) = setup().await;
     let case = pending_case(&router, 1).await;
-    let mut claims = reviewer::new_claims("asha", Utc::now().timestamp());
-    claims.scope = vec![SCOPE_READ.into()];
-    let token = reviewer::sign(&state.auth.reviewer_jwt_key, &claims);
-    let (status, _, _) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, body) = decide(&router, &token, &case.number, approve()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "insufficient_scope");
-    assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+    as_victim(
+        &router,
+        &case,
+        "PUT",
+        "/api/cases/me/complaint",
+        Some(complaint()),
+    )
+    .await;
 
-    claims.scope = vec![];
-    let token = reviewer::sign(&state.auth.reviewer_jwt_key, &claims);
-    let (status, _, _) = get(&router, &token, QUEUE).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, rev_token) = reviewer_as(&state, &router, "rev", ReviewerRole::Reviewer).await;
+    let (_, _, aud_token) = reviewer_as(&state, &router, "aud", ReviewerRole::Auditor).await;
+    let (_, _, sen_token) = reviewer_as(&state, &router, "sen", ReviewerRole::SeniorReviewer).await;
+
+    // Auditor: queue metadata + audit OK, complaint decryption + decisions forbidden.
+    let (status, _, _) = get(&router, &aud_token, QUEUE).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = get(&router, &aud_token, &format!("{QUEUE}/{}", case.number)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "insufficient_scope");
+    let (status, body) = decide(&router, &aud_token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "insufficient_scope");
+
+    // Plain reviewer cannot read the audit log.
+    let (status, _, body) = get(&router, &rev_token, AUDIT).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "insufficient_scope");
+
+    // Auditor and senior reviewer can read sanitized audit metadata (no complaint text or hashes).
+    for tok in [&aud_token, &sen_token] {
+        let (status, _, page) = get(&router, tok, &format!("{AUDIT}?limit=20")).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let raw = page.to_string();
+        assert!(!raw.contains("धमकी"));
+        assert!(!raw.contains("STATEWORDS"));
+        assert!(!raw.contains(&case.hashes[0]));
+        assert!(!raw.contains("ip_hmac"));
+    }
+
+    // Legacy read-only scope check still denies decisions.
+    let (id, username) = create_reviewer(&state, "ro", ReviewerRole::Reviewer, None).await;
+    let mut claims = reviewer::new_claims(
+        id,
+        &username,
+        ReviewerRole::Reviewer,
+        1,
+        Utc::now().timestamp(),
+    );
+    claims.scope = vec![SCOPE_READ.into()];
+    let ro_token = reviewer::sign(&state.auth.reviewer_jwt_key, &claims);
+    let (status, body) = decide(&router, &ro_token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres and Redis"]
+async fn two_person_approval_writes_outbox_only_on_second_distinct_senior_approval() {
+    let (state, router) = setup().await;
+    let (rev_id, rev_name, rev_token) =
+        reviewer_as(&state, &router, "first", ReviewerRole::Reviewer).await;
+    let (_, _, other_rev_token) =
+        reviewer_as(&state, &router, "other", ReviewerRole::Reviewer).await;
+    let (sen1_id, sen1_name, sen1_token) =
+        reviewer_as(&state, &router, "sen1", ReviewerRole::SeniorReviewer).await;
+    let (sen2_id, sen2_name, sen2_token) =
+        reviewer_as(&state, &router, "sen2", ReviewerRole::SeniorReviewer).await;
+
+    // active_threat = true requires two-person approval by default.
+    let case = pending_case_with_threat(&router, 2, true).await;
+
+    // First approval by a regular reviewer leaves the case pending_review and writes zero outbox events.
+    let (status, body) = decide(&router, &rev_token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pending_review");
+    assert_eq!(body["awaiting_second_approval"], true);
+    assert_eq!(body["first_approved_by"], rev_name);
+    assert_eq!(body["webhooks_queued"], 0);
+    assert_eq!(status_of(&state.pool, case.id).await, "pending_review");
+    assert!(events(&state.pool, case.id).await.is_empty());
+
+    // Same reviewer and another regular reviewer cannot finalize.
+    for tok in [&rev_token, &other_rev_token] {
+        let (status, body) = decide(&router, tok, &case.number, approve()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "insufficient_scope");
+    }
+    assert!(events(&state.pool, case.id).await.is_empty());
+
+    // A distinct senior reviewer finalizes approval and atomically writes outbox events.
+    let (status, body) = decide(&router, &sen2_token, &case.number, approve()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "approved");
+    assert_eq!(body["awaiting_second_approval"], false);
+    assert_eq!(body["reviewed_by"], sen2_name);
+    assert_eq!(body["first_approved_by"], rev_name);
+    assert_eq!(body["webhooks_queued"], 2);
+    assert_eq!(
+        events(&state.pool, case.id).await,
+        webhooks_for(Event::HashAdded, 1, &case)
+    );
+    let (first_id, final_id): (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT first_approved_by_id, reviewed_by_id FROM cases WHERE id = $1")
+            .bind(case.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!((first_id, final_id), (Some(rev_id), Some(sen2_id)));
+
+    // A senior reviewer who gives the first approval cannot finalize their own case.
+    let self_case = pending_case_with_threat(&router, 1, true).await;
+    let (status, body) = decide(&router, &sen1_token, &self_case.number, approve()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["awaiting_second_approval"], true);
+    assert_eq!(body["first_approved_by"], sen1_name);
+    let (status, body) = decide(&router, &sen1_token, &self_case.number, approve()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "insufficient_scope");
+    assert!(events(&state.pool, self_case.id).await.is_empty());
+
+    // Database check constraint also prevents self-finalization.
+    let err = sqlx::query(
+        "UPDATE cases SET status = 'approved', reviewed_by = $2, reviewed_by_id = $3, reviewed_at = now() WHERE id = $1",
+    )
+    .bind(self_case.id)
+    .bind(&sen1_name)
+    .bind(sen1_id)
+    .execute(&state.pool)
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("cases_two_person_distinct"),
+        "{err}"
+    );
+
+    // Voluntary second review on a standard case works too.
+    let std_case = pending_case(&router, 1).await;
+    let (status, body) = decide(
+        &router,
+        &rev_token,
+        &std_case.number,
+        json!({ "decision": "approve", "request_second_review": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pending_review");
+    assert_eq!(body["awaiting_second_approval"], true);
+    assert!(events(&state.pool, std_case.id).await.is_empty());
 }
 
 // ---------- the queue ----------
@@ -402,8 +704,8 @@ async fn walk(app: &Router, token: &str, status: &str, limit: usize) -> Vec<Valu
 #[ignore = "needs Postgres and Redis"]
 async fn the_queue_lists_waiting_cases_oldest_first_without_secrets() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
-    let first = pending_case(&router, 3).await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
+    let first = pending_case_with_threat(&router, 3, true).await;
     as_victim(
         &router,
         &first,
@@ -412,8 +714,8 @@ async fn the_queue_lists_waiting_cases_oldest_first_without_secrets() {
         Some(complaint()),
     )
     .await;
-    let second = pending_case(&router, 1).await;
-    let third = pending_case(&router, 1).await;
+    let second = pending_case_with_threat(&router, 1, true).await;
+    let third = pending_case_with_threat(&router, 1, true).await;
     // Same moment for two of them: the cursor must neither skip nor repeat one.
     sqlx::query(
         "UPDATE cases SET status_changed_at = (SELECT status_changed_at FROM cases WHERE id = $1) WHERE id = $2",
@@ -456,8 +758,8 @@ async fn the_queue_lists_waiting_cases_oldest_first_without_secrets() {
 #[tokio::test]
 #[ignore = "needs Postgres and Redis"]
 async fn bad_queue_queries_are_refused() {
-    let (_, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (state, router) = setup().await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     for query in [
         "status=submitted",
         "status=withdrawn",
@@ -526,7 +828,7 @@ fn order_of(all: &[Value], cases: &[&Case]) -> Vec<usize> {
 #[ignore = "needs Postgres and Redis"]
 async fn the_queue_puts_urgent_cases_first_and_says_why() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     let yes = Some(true);
     // In the order expected back: (answers, hours waited, band, reasons).
     let expected = [
@@ -611,7 +913,7 @@ async fn the_queue_puts_urgent_cases_first_and_says_why() {
 #[ignore = "needs Postgres and Redis"]
 async fn paging_by_band_holds_still_while_cases_arrive_age_and_leave() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     let answers = |threat, shared| (Some(true), threat, shared);
     let mut mine = Vec::new();
     for (a, hours) in [
@@ -694,7 +996,7 @@ async fn paging_by_band_holds_still_while_cases_arrive_age_and_leave() {
 #[ignore = "needs Postgres and Redis"]
 async fn a_case_shows_its_hashes_and_the_complaint_summary_and_the_look_is_logged() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, username, token) = reviewer(&state, &router, "asha").await;
     let case = pending_case(&router, 2).await;
     let path = format!("{QUEUE}/{}", case.number.to_lowercase().replace('-', ""));
 
@@ -732,7 +1034,7 @@ async fn a_case_shows_its_hashes_and_the_complaint_summary_and_the_look_is_logge
         .collect();
     assert_eq!(looks.len(), 2);
     assert_eq!(looks[0].0, "reviewer");
-    assert_eq!(looks[0].1.as_deref(), Some("asha"));
+    assert_eq!(looks[0].1.as_deref(), Some(username.as_str()));
     assert_eq!(looks[0].3["complaint_shown"], false);
     assert_eq!(looks[1].3["complaint_shown"], true);
     assert!(!looks[1].3.to_string().contains("धमकी"));
@@ -742,7 +1044,7 @@ async fn a_case_shows_its_hashes_and_the_complaint_summary_and_the_look_is_logge
 #[ignore = "needs Postgres and Redis"]
 async fn cases_not_sent_or_taken_back_are_closed_to_reviewers() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     let not_sent = open_case(&router, 1).await;
     let withdrawn = pending_case(&router, 1).await;
     as_victim(&router, &withdrawn, "POST", "/api/cases/me/withdraw", None).await;
@@ -770,14 +1072,14 @@ async fn cases_not_sent_or_taken_back_are_closed_to_reviewers() {
 #[ignore = "needs Postgres and Redis"]
 async fn approving_saves_a_hash_added_for_every_hash() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (rev_id, username, token) = reviewer(&state, &router, "asha").await;
     let case = pending_case(&router, 3).await;
     assert!(events(&state.pool, case.id).await.is_empty());
 
     let (status, body) = decide(&router, &token, &case.number, approve()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "approved");
-    assert_eq!(body["reviewed_by"], "asha");
+    assert_eq!(body["reviewed_by"], username);
     assert_eq!(body["webhooks_queued"], 3);
     let added = webhooks_for(Event::HashAdded, 1, &case);
     assert_eq!(events(&state.pool, case.id).await, added);
@@ -791,7 +1093,7 @@ async fn approving_saves_a_hash_added_for_every_hash() {
         decisions,
         [(
             "reviewer".to_string(),
-            Some("asha".to_string()),
+            Some(username.clone()),
             "case.status_changed".to_string(),
             json!({ "kind": "intake", "from": "pending_review", "to": "approved" }),
         )]
@@ -799,7 +1101,8 @@ async fn approving_saves_a_hash_added_for_every_hash() {
     assert_eq!(audit::verify_chain(&state.pool).await.unwrap(), None);
 
     let (_, _, shown) = get(&router, &token, &format!("{QUEUE}/{}", case.number)).await;
-    assert_eq!(shown["review"]["reviewed_by"], "asha");
+    assert_eq!(shown["review"]["reviewed_by"], username);
+    assert_eq!(shown["review"]["reviewed_by_id"], rev_id.to_string());
     assert_eq!(shown["review"]["reviewed_at"], body["reviewed_at"]);
     assert_eq!(shown["review"]["reason"], Value::Null);
     let approved = walk(&router, &token, "approved", 100).await;
@@ -820,7 +1123,7 @@ async fn approving_saves_a_hash_added_for_every_hash() {
 #[ignore = "needs Postgres and Redis"]
 async fn rejecting_needs_a_reason_and_tells_no_platform() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, username, token) = reviewer(&state, &router, "asha").await;
     let case = pending_case(&router, 2).await;
 
     for body in [
@@ -847,7 +1150,7 @@ async fn rejecting_needs_a_reason_and_tells_no_platform() {
     );
     let rows = audit_rows(&state.pool, case.id).await;
     let last = rows.iter().rfind(|r| r.2 == "case.status_changed").unwrap();
-    assert_eq!(last.1.as_deref(), Some("asha"));
+    assert_eq!(last.1.as_deref(), Some(username.as_str()));
     assert_eq!(last.3["to"], "rejected");
 
     // Final: no second thoughts.
@@ -860,7 +1163,7 @@ async fn rejecting_needs_a_reason_and_tells_no_platform() {
 #[ignore = "needs Postgres and Redis"]
 async fn a_possible_minor_can_only_be_rejected() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
     for age in [Some(false), None] {
         let case = pending_case(&router, 2).await;
         set_case(&state.pool, &case, (age, false, true), 1.0).await;
@@ -887,7 +1190,7 @@ async fn a_possible_minor_can_only_be_rejected() {
 #[ignore = "needs Postgres and Redis"]
 async fn the_person_sees_the_rejection_code_and_never_the_note() {
     let (state, router) = setup().await;
-    let token = reviewer(&router, "asha").await;
+    let (_, username, token) = reviewer(&state, &router, "asha").await;
     // A reviewer may find it in the written account, whatever the age answer was.
     for code in [
         "possible_minor",
@@ -922,7 +1225,7 @@ async fn the_person_sees_the_rejection_code_and_never_the_note() {
             assert_eq!(status, StatusCode::OK, "{path}: {mine}");
             let text = mine.to_string();
             assert!(
-                !text.contains("NOTEWORDS") && !text.contains("asha"),
+                !text.contains("NOTEWORDS") && !text.contains(&username),
                 "{path}: {text}"
             );
         }
@@ -955,8 +1258,8 @@ async fn the_person_sees_the_rejection_code_and_never_the_note() {
 #[ignore = "needs Postgres and Redis"]
 async fn of_two_reviewers_at_once_the_second_gets_409() {
     let (state, router) = setup().await;
-    let asha = reviewer(&router, "asha").await;
-    let ben = reviewer(&router, "ben").await;
+    let (_, asha_name, asha) = reviewer(&state, &router, "asha").await;
+    let (_, ben_name, ben) = reviewer(&state, &router, "ben").await;
     for round in 0..8 {
         let case = pending_case(&router, 2).await;
         let ((a, a_body), (b, b_body)) = tokio::join!(
@@ -967,9 +1270,9 @@ async fn of_two_reviewers_at_once_the_second_gets_409() {
         statuses.sort();
         assert_eq!(statuses, [200, 409], "round {round}: {a_body} {b_body}");
         let (winner, status, loser) = if a == StatusCode::OK {
-            ("asha", "approved", b_body)
+            (asha_name.as_str(), "approved", b_body)
         } else {
-            ("ben", "rejected", a_body)
+            (ben_name.as_str(), "rejected", a_body)
         };
         assert_eq!(loser["code"], "conflict");
 
@@ -1017,7 +1320,7 @@ async fn the_public_upload_check_never_reveals_an_approved_case() {
     };
     let state = state_with(demo).await;
     let router = app(state.clone());
-    let token = reviewer(&router, "asha").await;
+    let (_, _, token) = reviewer(&state, &router, "asha").await;
 
     let case = pending_case(&router, 1).await;
     decide(&router, &token, &case.number, approve()).await;

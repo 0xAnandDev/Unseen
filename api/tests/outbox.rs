@@ -119,7 +119,7 @@ async fn as_victim(state: &AppState, router: &Router, case: &Case, action: &str)
 }
 
 async fn approve(state: &AppState, router: &Router, case: &Case) -> (StatusCode, Value) {
-    let token = reviewer_token(state);
+    let token = reviewer_token(state).await;
     let path = format!("/api/review/cases/{}/decision", case.number);
     let bearer = format!("Bearer {token}");
     let body = json!({ "decision": "approve" });
@@ -130,9 +130,31 @@ async fn approve(state: &AppState, router: &Router, case: &Case) -> (StatusCode,
     .await
 }
 
-fn reviewer_token(state: &AppState) -> String {
+async fn reviewer_token(state: &AppState) -> String {
+    let id = Uuid::new_v4();
+    let username = format!("asha-{}", id.simple());
+    sqlx::query(
+        r#"
+        INSERT INTO reviewers (id, username, display_name, role, password_hash)
+        VALUES ($1, $2, 'Asha Test', 'senior_reviewer', 'unused-in-token-test')
+        "#,
+    )
+    .bind(id)
+    .bind(&username)
+    .execute(&state.pool)
+    .await
+    .unwrap();
     let key = &state.auth.reviewer_jwt_key;
-    reviewer::sign(key, &reviewer::new_claims("asha", Utc::now().timestamp()))
+    reviewer::sign(
+        key,
+        &reviewer::new_claims(
+            id,
+            &username,
+            reviewer::ReviewerRole::SeniorReviewer,
+            1,
+            Utc::now().timestamp(),
+        ),
+    )
 }
 
 async fn sandbox_case(router: &Router, hash: &str) -> (Uuid, String) {

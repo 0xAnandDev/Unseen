@@ -300,6 +300,7 @@ mod tests {
                 "/api/review/cases/{case_number}/decision",
                 Standard,
             ),
+            (Method::GET, "/api/review/audit", Standard),
             (Method::GET, "/api/cases/me", CaseAccess),
             (Method::GET, "/api/cases/me/status", CaseAccess),
             (Method::POST, "/api/cases/me/submit", CaseAccess),

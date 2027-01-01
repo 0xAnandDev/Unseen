@@ -6,14 +6,32 @@ use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
-    expire_cases_before, outbox, retention,
+    expire_cases_before, outbox, retention, reviewer,
 };
 use unseen_common::queue::Queue;
+
+enum Cli {
+    Serve,
+    Purge(retention::Command),
+    Reviewer(reviewer::ReviewerCommand),
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    if args.first().map(String::as_str) == Some("reviewer") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        return reviewer::ReviewerCommand::parse(&rest).map(Cli::Reviewer);
+    }
+    match retention::Command::parse(args) {
+        Ok(retention::Command::Serve) => Ok(Cli::Serve),
+        Ok(cmd) => Ok(Cli::Purge(cmd)),
+        Err(usage) => Err(format!("{usage}\n\n{}", reviewer::CLI_USAGE)),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let command = retention::Command::parse(&args).unwrap_or_else(|usage| {
+    let command = parse_cli(&args).unwrap_or_else(|usage| {
         eprintln!("{usage}");
         std::process::exit(2);
     });
@@ -31,8 +49,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set (see .env.example)");
-    if command != retention::Command::Serve {
-        return purge(&database_url, command).await;
+    match command {
+        Cli::Purge(cmd) => return purge(&database_url, cmd).await,
+        Cli::Reviewer(cmd) => return manage_reviewer(&database_url, cmd).await,
+        Cli::Serve => {}
     }
     let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL must be set (see .env.example)");
     // Checked before connecting to anything, so a missing key fails fast.
@@ -73,6 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.web.allowed_origins.is_empty() {
         tracing::info!("ALLOWED_ORIGINS is empty: browsers on other sites can't call this API");
     }
+    tracing::info!(
+        two_person_active_threat = state.cases.two_person_active_threat,
+        "review dual-control policy loaded"
+    );
 
     // Moves committed webhooks from the database to Redis, for the worker to deliver.
     tokio::spawn(outbox::run(state.pool.clone(), state.queue.clone()));
@@ -134,4 +158,22 @@ async fn purge(
         println!("Deleted for good:\n{report}");
     }
     Ok(())
+}
+
+/// `unseen-api reviewer ...`: manage individual reviewer accounts via CLI only.
+async fn manage_reviewer(
+    database_url: &str,
+    command: reviewer::ReviewerCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let complaint_key = match &command {
+        reviewer::ReviewerCommand::EnrollTotp { .. } => Some(ComplaintKey::from_env()?),
+        _ => None,
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    reviewer::run_cli(&pool, command, complaint_key.as_ref()).await
 }

@@ -32,7 +32,9 @@ use crate::complaint::{self, ComplaintCategory, Platform, SavedComplaint};
 use crate::dossier::AttestationRecord;
 use crate::error::{ApiError, ErrorBody};
 use crate::extract::{Json as Body, Path, Query};
-use crate::reviewer::{ReviewerSession, SCOPE_READ, SCOPE_WRITE};
+use crate::reviewer::{
+    ReviewerRole, ReviewerSession, SCOPE_APPROVE_SECOND, SCOPE_AUDIT, SCOPE_READ, SCOPE_WRITE,
+};
 use crate::{AppState, audit};
 
 /// The statuses reviewers can see: waiting for them, or decided by them. Not `submitted`
@@ -205,6 +207,17 @@ pub struct QueuedCase {
     pub triage: Option<Triage>,
     #[sqlx(flatten)]
     pub attestation: AttestationRecord,
+    /// First approver ID when dual-control approval has started.
+    pub first_approved_by_id: Option<Uuid>,
+    /// First approver username when dual-control approval has started.
+    pub first_approved_by: Option<String>,
+    /// When the first approval was recorded.
+    pub first_approved_at: Option<DateTime<Utc>>,
+    /// True when the case requires a second distinct senior reviewer approval.
+    pub requires_second_approval: bool,
+    /// True when awaiting a second approval while still `pending_review`.
+    #[sqlx(skip)]
+    pub awaiting_second_approval: bool,
     /// Its band's number, 1 to 4.
     #[serde(skip)]
     band: i16,
@@ -345,6 +358,8 @@ pub async fn list_cases(
                    a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
                    a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
                    a.attested_at,
+                   c.first_approved_by_id, c.first_approved_by, c.first_approved_at,
+                   c.requires_second_approval,
                    CASE WHEN a.is_over_18_when_taken IS NOT TRUE THEN 1
                         WHEN a.active_threat IS TRUE OR c.status_changed_at < $2 THEN 2
                         WHEN a.shared_without_consent THEN 3
@@ -377,6 +392,7 @@ pub async fn list_cases(
         for case in &mut cases {
             let band = TriageBand::from_number(case.band);
             case.triage = Some(Triage::new(band, case, long_wait_before));
+            case.awaiting_second_approval = case.first_approved_by_id.is_some();
         }
     }
     let next_cursor = cases.last().filter(|_| more).map(|last| {
@@ -408,6 +424,14 @@ pub struct ReviewCase {
     pub complaint: Option<ComplaintSummary>,
     /// `null` while the case waits.
     pub review: Option<ReviewRecord>,
+    /// First approver details when dual-control approval has been recorded.
+    pub first_approved_by_id: Option<Uuid>,
+    pub first_approved_by: Option<String>,
+    pub first_approved_at: Option<DateTime<Utc>>,
+    /// True when the case requires two distinct reviewers to finalize approval.
+    pub requires_second_approval: bool,
+    /// True when the first approval is recorded and the case awaits a second senior reviewer.
+    pub awaiting_second_approval: bool,
 }
 
 /// The parts of the complaint a decision needs, decrypted. Left out: the person's place and
@@ -450,6 +474,8 @@ impl From<SavedComplaint> for ComplaintSummary {
 pub struct ReviewRecord {
     #[schema(example = "asha.r")]
     pub reviewed_by: String,
+    /// Immutable reviewer UUID for decisions made after individual identities were added.
+    pub reviewed_by_id: Option<Uuid>,
     pub reviewed_at: DateTime<Utc>,
     /// Why it was rejected, as the person is told. `null` for approvals, and for rejections
     /// from before these codes.
@@ -466,9 +492,14 @@ struct CaseRow {
     created_at: DateTime<Utc>,
     status_changed_at: DateTime<Utc>,
     reviewed_by: Option<String>,
+    reviewed_by_id: Option<Uuid>,
     reviewed_at: Option<DateTime<Utc>>,
     review_reason: Option<String>,
     rejection_code: Option<RejectionCode>,
+    first_approved_by_id: Option<Uuid>,
+    first_approved_by: Option<String>,
+    first_approved_at: Option<DateTime<Utc>>,
+    requires_second_approval: bool,
     #[sqlx(flatten)]
     attestation: AttestationRecord,
 }
@@ -501,6 +532,8 @@ pub async fn get_case(
     Path(case_number): Path<String>,
 ) -> Result<([(HeaderName, HeaderValue); 1], Json<ReviewCase>), ApiError> {
     session.require(SCOPE_READ)?;
+    // Auditors inspect metadata and the audit log only: never decrypt complaints or show hashes.
+    session.require_role(&[ReviewerRole::Reviewer, ReviewerRole::SeniorReviewer])?;
     let number = credentials::normalize_case_number(&case_number).ok_or_else(no_such_case)?;
 
     let mut tx = state.pool.begin().await?;
@@ -508,7 +541,9 @@ pub async fn get_case(
     let row: Option<CaseRow> = sqlx::query_as(
         r#"
         SELECT c.id, c.case_number, c.status, c.created_at, c.status_changed_at,
-               c.reviewed_by, c.reviewed_at, c.review_reason, c.rejection_code,
+               c.reviewed_by, c.reviewed_by_id, c.reviewed_at, c.review_reason, c.rejection_code,
+               c.first_approved_by_id, c.first_approved_by, c.first_approved_at,
+               c.requires_second_approval,
                a.attestation_version, a.is_depicted_or_authorized, a.is_over_18_when_taken,
                a.content_is_intimate, a.shared_without_consent, a.active_threat, a.good_faith,
                a.attested_at
@@ -537,10 +572,15 @@ pub async fn get_case(
     // Someone other than the person read their words: that belongs in the log.
     audit::append(
         &mut tx,
-        &ip.reviewer(&state, &session.reviewer_id),
+        &ip.reviewer(&state, &session.username),
         "case.review_opened",
         Some(row.id),
-        json!({ "status": row.status.as_str(), "complaint_shown": complaint.is_some() }),
+        json!({
+            "reviewer_id": session.id,
+            "role": session.role.as_str(),
+            "status": row.status.as_str(),
+            "complaint_shown": complaint.is_some(),
+        }),
     )
     .await?;
     tx.commit().await?;
@@ -548,12 +588,17 @@ pub async fn get_case(
     let review = match (row.reviewed_by, row.reviewed_at) {
         (Some(reviewed_by), Some(reviewed_at)) => Some(ReviewRecord {
             reviewed_by,
+            reviewed_by_id: row.reviewed_by_id,
             reviewed_at,
             rejection_code: row.rejection_code,
             reason: row.review_reason,
         }),
         _ => None,
     };
+    let awaiting_second_approval =
+        row.status == CaseStatus::PendingReview && row.first_approved_by_id.is_some();
+    let requires_second_approval = row.requires_second_approval
+        || (row.attestation.active_threat == Some(true) && state.cases.two_person_active_threat);
     Ok((
         NO_STORE,
         Json(ReviewCase {
@@ -566,6 +611,11 @@ pub async fn get_case(
             attestation: row.attestation,
             complaint,
             review,
+            first_approved_by_id: row.first_approved_by_id,
+            first_approved_by: row.first_approved_by,
+            first_approved_at: row.first_approved_at,
+            requires_second_approval,
+            awaiting_second_approval,
         }),
     ))
 }
@@ -603,6 +653,8 @@ pub struct DecisionRequest {
         example = "The attestation and the complaint contradict each other"
     )]
     pub reason: Option<String>,
+    /// Optional on approval: require a second distinct senior reviewer to finalize.
+    pub request_second_review: Option<bool>,
 }
 
 impl DecisionRequest {
@@ -647,19 +699,35 @@ impl DecisionRequest {
     }
 }
 
-/// A decision that was made.
+/// A decision that was made (or a first approval awaiting a second senior reviewer).
 #[derive(Serialize, ToSchema)]
 pub struct DecisionReceipt {
     #[schema(example = "UNS-7K4Q-9M2X-ZP3D")]
     pub case_number: String,
-    /// `approved` or `rejected`.
+    /// `pending_review` (awaiting second approval), `approved`, or `rejected`.
     pub status: CaseStatus,
     #[schema(example = "asha.r")]
     pub reviewed_by: String,
     pub reviewed_at: DateTime<Utc>,
-    /// `hash.added` webhooks saved with the decision, to be sent within moments: one per
-    /// fingerprint when approved, 0 when rejected.
+    /// True when this call recorded the first approval of a dual-control case.
+    pub awaiting_second_approval: bool,
+    pub first_approved_by: Option<String>,
+    pub first_approved_at: Option<DateTime<Utc>>,
+    /// `hash.added` webhooks saved with the decision: one per fingerprint when finalized as
+    /// `approved`, 0 when awaiting second approval or rejected.
     pub webhooks_queued: usize,
+}
+
+#[derive(sqlx::FromRow)]
+struct DecisionCaseRow {
+    id: Uuid,
+    status: CaseStatus,
+    possible_minor: bool,
+    active_threat: Option<bool>,
+    first_approved_by_id: Option<Uuid>,
+    first_approved_by: Option<String>,
+    first_approved_at: Option<DateTime<Utc>>,
+    requires_second_approval: bool,
 }
 
 /// Approve or reject a case that is `pending_review`. Each case is decided once: if two
@@ -696,44 +764,129 @@ pub async fn decide(
     let number = credentials::normalize_case_number(&case_number).ok_or_else(no_such_case)?;
 
     let mut tx = state.pool.begin().await?;
-    let case: Option<(Uuid, bool)> = sqlx::query_as(
+    let case: Option<DecisionCaseRow> = sqlx::query_as(
         r#"
-        SELECT c.id, a.is_over_18_when_taken IS NOT TRUE
+        SELECT c.id, c.status,
+               (a.is_over_18_when_taken IS NOT TRUE) AS possible_minor,
+               a.active_threat,
+               c.first_approved_by_id, c.first_approved_by, c.first_approved_at,
+               c.requires_second_approval
         FROM cases c
         LEFT JOIN case_attestations a ON a.case_id = c.id
         WHERE c.case_number = $1 AND c.kind = 'intake'
+        FOR UPDATE OF c
         "#,
     )
     .bind(&number)
     .fetch_optional(&mut *tx)
     .await?;
-    let (case_id, possible_minor) = case.ok_or_else(no_such_case)?;
-    // Writes the audit row and the webhooks too, with the reviewer as the actor.
-    let moved = cases::transition(
-        &mut tx,
-        case_id,
-        Some(CaseStatus::PendingReview),
-        body.decision.status(),
-        &ip.reviewer(&state, &session.reviewer_id),
-    )
-    .await?;
-    // After the move, so that a case that isn't waiting gets its 409. Nothing is committed.
-    if possible_minor && body.decision == Decision::Approve {
+    let case = case.ok_or_else(no_such_case)?;
+    if case.status != CaseStatus::PendingReview {
+        return Err(ApiError::Conflict(format!(
+            "the case is {}, not pending_review",
+            case.status.as_str()
+        )));
+    }
+    if case.possible_minor && body.decision == Decision::Approve {
         return Err(ApiError::Unprocessable(
             "this case may show someone under 18, so it can't be approved: reject it with \
              rejection_code possible_minor"
                 .into(),
         ));
     }
+
+    let actor = ip.reviewer(&state, &session.username);
+    if body.decision == Decision::Approve {
+        let dual_control = (case.active_threat == Some(true)
+            && state.cases.two_person_active_threat)
+            || case.requires_second_approval
+            || case.first_approved_by_id.is_some()
+            || body.request_second_review.unwrap_or(false);
+
+        if dual_control {
+            match case.first_approved_by_id {
+                None => {
+                    let first_at: DateTime<Utc> = sqlx::query_scalar(
+                        r#"
+                        UPDATE cases
+                        SET first_approved_by_id = $2,
+                            first_approved_by = $3,
+                            first_approved_at = now(),
+                            requires_second_approval = TRUE,
+                            review_reason = COALESCE($4, review_reason)
+                        WHERE id = $1
+                        RETURNING first_approved_at
+                        "#,
+                    )
+                    .bind(case.id)
+                    .bind(session.id)
+                    .bind(&session.username)
+                    .bind(reason)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    audit::append(
+                        &mut tx,
+                        &actor,
+                        "case.first_approved",
+                        Some(case.id),
+                        json!({
+                            "reviewer_id": session.id,
+                            "username": session.username,
+                            "role": session.role.as_str(),
+                            "reason_present": reason.is_some(),
+                        }),
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    tracing::info!(
+                        case_id = %case.id,
+                        reviewer_id = %session.id,
+                        username = %session.username,
+                        "first dual-control approval recorded"
+                    );
+                    return Ok(Json(DecisionReceipt {
+                        case_number: number,
+                        status: CaseStatus::PendingReview,
+                        reviewed_by: session.username.clone(),
+                        reviewed_at: first_at,
+                        awaiting_second_approval: true,
+                        first_approved_by: Some(session.username),
+                        first_approved_at: Some(first_at),
+                        webhooks_queued: 0,
+                    }));
+                }
+                Some(first_id) => {
+                    session.require(SCOPE_APPROVE_SECOND)?;
+                    if first_id == session.id {
+                        return Err(ApiError::InsufficientScope(
+                            "a different senior reviewer must finalize this second approval".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Writes the audit row and (on final approval) the outbox webhooks too.
+    let moved = cases::transition(
+        &mut tx,
+        case.id,
+        Some(CaseStatus::PendingReview),
+        body.decision.status(),
+        &actor,
+    )
+    .await?;
     sqlx::query(
         r#"
         UPDATE cases
-        SET reviewed_by = $2, reviewed_at = $3, review_reason = $4, rejection_code = $5
+        SET reviewed_by = $2, reviewed_by_id = $3, reviewed_at = $4,
+            review_reason = COALESCE($5, review_reason), rejection_code = $6
         WHERE id = $1
         "#,
     )
-    .bind(case_id)
-    .bind(&session.reviewer_id)
+    .bind(case.id)
+    .bind(&session.username)
+    .bind(session.id)
     .bind(moved.status_changed_at)
     .bind(reason)
     .bind(rejection_code)
@@ -741,14 +894,176 @@ pub async fn decide(
     .await?;
     tx.commit().await?;
 
-    tracing::info!(%case_id, reviewer_id = %session.reviewer_id, to = moved.to.as_str(), "case reviewed");
+    tracing::info!(
+        case_id = %case.id,
+        reviewer_id = %session.id,
+        username = %session.username,
+        to = moved.to.as_str(),
+        "case reviewed"
+    );
     Ok(Json(DecisionReceipt {
         case_number: number,
         status: moved.to,
-        reviewed_by: session.reviewer_id,
+        reviewed_by: session.username,
         reviewed_at: moved.status_changed_at,
+        awaiting_second_approval: false,
+        first_approved_by: case.first_approved_by,
+        first_approved_at: case.first_approved_at,
         webhooks_queued: moved.hashes.len(),
     }))
+}
+
+// ---------- GET /api/review/audit ----------
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AuditQuery {
+    /// Entries per page, 1 to 100. Default 50.
+    #[param(minimum = 1, maximum = 100, example = 50)]
+    pub limit: Option<i64>,
+    /// Return entries with `id < before_id` (descending pagination).
+    pub before_id: Option<i64>,
+    /// Filter by exact audit action, e.g. `case.status_changed`.
+    pub action: Option<String>,
+    /// Filter by case number.
+    pub case_number: Option<String>,
+}
+
+/// Safe, read-only audit event metadata: no IP HMAC, no hashes, no plaintext complaint text.
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
+pub struct AuditEventView {
+    pub id: i64,
+    pub occurred_at: DateTime<Utc>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub case_number: Option<String>,
+    pub details: serde_json::Value,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AuditPage {
+    pub events: Vec<AuditEventView>,
+    pub next_before_id: Option<i64>,
+}
+
+/// Keep only safe scalar audit metadata keys so no complaint text, hash, or secret can ever leak.
+fn sanitize_audit_details(raw: serde_json::Value) -> serde_json::Value {
+    const ALLOWED: &[&str] = &[
+        "from",
+        "to",
+        "status",
+        "role",
+        "username",
+        "reviewer_id",
+        "mfa",
+        "complaint_shown",
+        "reason_present",
+        "failed_attempts",
+        "failed_pin_attempts",
+        "locked_until",
+        "rule",
+        "hashes_deleted",
+        "expires_in",
+        "jti",
+    ];
+    let serde_json::Value::Object(map) = raw else {
+        return json!({});
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if ALLOWED.contains(&k.as_str()) {
+            out.insert(k, v);
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Read-only paginated audit log metadata for `senior_reviewer` and `auditor`.
+#[utoipa::path(
+    get,
+    path = "/api/review/audit",
+    tag = "review",
+    security(("reviewer_session" = ["review:audit"])),
+    params(AuditQuery),
+    responses(
+        (status = 200, description = "One page of audit events, newest first", body = AuditPage,
+            headers(("Cache-Control" = String, description = "`no-store`"))),
+        (status = 400, description = "Invalid `limit` or `before_id`", body = ErrorBody),
+        (status = 401, description = "No valid reviewer session (`code`: `invalid_token`)", body = ErrorBody),
+        (status = 403, description = "The session lacks `review:audit` (`insufficient_scope`)", body = ErrorBody),
+    )
+)]
+pub async fn list_audit(
+    State(state): State<AppState>,
+    session: ReviewerSession,
+    Query(query): Query<AuditQuery>,
+) -> Result<([(HeaderName, HeaderValue); 1], Json<AuditPage>), ApiError> {
+    session.require(SCOPE_AUDIT)?;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(ApiError::BadRequest(format!(
+            "limit must be between 1 and {MAX_LIMIT}"
+        )));
+    }
+    if query.before_id.is_some_and(|id| id <= 0) {
+        return Err(ApiError::BadRequest("before_id must be positive".into()));
+    }
+    let action = query
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let case_number = match query
+        .case_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => Some(
+            credentials::normalize_case_number(raw)
+                .ok_or_else(|| ApiError::BadRequest("invalid case_number".into()))?,
+        ),
+    };
+
+    let mut events: Vec<AuditEventView> = sqlx::query_as(
+        r#"
+        SELECT a.id, a.occurred_at, a.actor_type, a.actor_id, a.action,
+               c.case_number, a.details
+        FROM audit_logs a
+        LEFT JOIN cases c ON c.id = a.case_id
+        WHERE ($1::bigint IS NULL OR a.id < $1)
+          AND ($2::text IS NULL OR a.action = $2)
+          AND ($3::text IS NULL OR c.case_number = $3)
+        ORDER BY a.id DESC
+        LIMIT $4
+        "#,
+    )
+    .bind(query.before_id)
+    .bind(action)
+    .bind(case_number.as_deref())
+    .bind(limit + 1)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let more = events.len() as i64 > limit;
+    events.truncate(limit as usize);
+    for e in &mut events {
+        e.details = sanitize_audit_details(std::mem::take(&mut e.details));
+    }
+    let next_before_id = if more {
+        events.last().map(|e| e.id)
+    } else {
+        None
+    };
+    Ok((
+        NO_STORE,
+        Json(AuditPage {
+            events,
+            next_before_id,
+        }),
+    ))
 }
 
 #[cfg(test)]
