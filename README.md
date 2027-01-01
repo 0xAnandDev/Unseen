@@ -398,7 +398,7 @@ cargo run -p unseen-api -- purge --execute   # deletes for good
 
 1. **Transactional outbox.** Whatever approves, withdraws or expires a case also writes one row per fingerprint to `outbox_events`, in the same PostgreSQL transaction. Both are saved or neither is, so no platform hears of a change that was rolled back. No request puts jobs in Redis.
 2. A **dispatcher** inside the API looks for new rows twice a second, moves them to the Redis queue in batches, and then marks them `dispatched_at`. Several API replicas can do this at once (`FOR UPDATE SKIP LOCKED`), and an event waits until all earlier ones of its case are in the queue. If Redis is down, or the process dies halfway, the rows stay and are sent again with the same `event_id`, so a platform may see a repeat but never a different event. `attempts` and `last_error` say what went wrong.
-3. The **worker** takes jobs out of Redis and POSTs them to the platform, signed with HMAC-SHA256. Before every try it drops a `hash.added` that a newer change to the case has overtaken (`event_version`), so a retry can't bring back a withdrawn image.
+3. The **worker** atomically moves each job from Redis into a `processing` list under a unique claim ID with a visibility lease (`RPOP` + `LPUSH` + `ZADD` inside a Lua script, default 30 s lease for a 10 s HTTP timeout) and POSTs it to the platform, signed with HMAC-SHA256. The job leaves `processing` only after delivery, stale drop, retry scheduling, or dead-lettering; a startup and periodic reaper re-queues any job whose lease expired. Before every try it drops a `hash.added` that a newer change to the case has overtaken (`event_version`), so a retry can't bring back a withdrawn image.
 4. If the platform answers 5xx, 408 or 429, or can't be reached, the worker waits and tries again: 1s, 2s, 4s, 8s, 16s (doubling, capped at 60s, plus up to 20% random jitter). After 6 tries, or on any other 4xx, the job goes to a **dead-letter** list for a person to inspect.
 5. The **mock platform** checks the signature, ignores webhooks it has already processed (same idempotency key), and keeps a blocklist. Its `/uploads/check` endpoint tells you whether a new upload's fingerprint is within 31 bits of a blocked one.
 
@@ -463,7 +463,7 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 
 ## Known limits (fine for a demo)
 
-- A job is removed from Redis when the worker starts sending it. If the worker process is killed mid-request, that one job is lost. A production version would use a "processing" list (`BLMOVE`) or Redis Streams with acknowledgements.
+- If the worker is killed mid-request, the job stays in `<prefix>:processing` until its visibility lease expires (default 30 s), after which a startup or periodic reaper re-queues it. Redelivery reuses the same `event_id` idempotency key, so platforms must deduplicate webhooks (as `mock-platform` does).
 - An approved case's rows in `outbox_events` are kept, fingerprints included, as long as the case is. Those of withdrawn and rejected cases go with the 30-day deletion.
 - The worker sends webhooks to one platform (`PLATFORM_WEBHOOK_URL`).
 - Jobs on the dead-letter list keep their fingerprint until someone clears the list. The 30-day deletion only cleans PostgreSQL.

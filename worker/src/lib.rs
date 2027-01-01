@@ -1,26 +1,36 @@
 //! The webhook worker.
 //!
 //! In a loop it:
-//! 1. moves any failed jobs whose wait is over back into the queue,
-//! 2. takes one job out of Redis,
-//! 3. drops it if it is a `hash.added` that a newer change to the case (a withdrawal) has
+//! 1. on startup and periodically, returns any in-flight jobs whose visibility lease expired
+//!    (e.g. from a crashed worker) back to the main queue,
+//! 2. moves any failed jobs whose wait is over back into the queue,
+//! 3. atomically moves one job from the main queue into the `processing` list with a lease,
+//! 4. drops it if it is a `hash.added` that a newer change to the case (a withdrawal) has
 //!    overtaken, otherwise sends it to the platform as a signed webhook,
-//! 4. on a temporary failure (HTTP 5xx, 408, 429, network error) parks it for a
-//!    while (1s, 2s, 4s, 8s ... "exponential backoff") and tries again later;
-//!    on a permanent failure (other 4xx) or after too many tries, moves it to
-//!    the dead-letter list for a person to look at.
+//! 5. removes the job from `processing` and clears its lease only after it is delivered,
+//!    dropped as stale, moved to retry backoff (1s, 2s, 4s, 8s ... capped), or moved to the
+//!    dead-letter list for a person to look at.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rand::Rng;
 use tokio::sync::watch;
 use unseen_common::{
     delivery_log::{DeliveryLogEntry, Stage},
-    job::{Event, Job, WebhookPayload},
-    queue::{Queue, QueueError},
+    job::{Event, WebhookPayload},
+    queue::{LeasedJob, Queue, QueueError},
     signing::{EVENT_HEADER, IDEMPOTENCY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, sign},
 };
+
+/// Extra safety margin added on top of `Config::request_timeout` for the default lease.
+pub const LEASE_MARGIN: Duration = Duration::from_secs(20);
+/// Minimum margin required above `Config::request_timeout` when reading `WORKER_LEASE_MS`.
+const MIN_LEASE_MARGIN: Duration = Duration::from_secs(10);
+/// How often the background reaper checks for expired in-flight leases.
+pub const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum expired jobs recovered per Redis call.
+const REAP_BATCH_SIZE: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -122,10 +132,33 @@ pub async fn deliver(
     }
 }
 
+/// Read optional lease and reaper settings from the environment, keeping the lease
+/// comfortably longer than `config.request_timeout`.
+pub fn lease_settings_from_env(config: &Config) -> (Duration, Duration) {
+    fn num(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    }
+    let default_lease = config.request_timeout.saturating_add(LEASE_MARGIN);
+    let min_lease = config.request_timeout.saturating_add(MIN_LEASE_MARGIN);
+    let lease = Duration::from_millis(num("WORKER_LEASE_MS", default_lease.as_millis() as u64))
+        .max(min_lease);
+    let reap = Duration::from_millis(num(
+        "WORKER_REAP_INTERVAL_MS",
+        DEFAULT_REAP_INTERVAL.as_millis() as u64,
+    ))
+    .max(Duration::from_millis(100));
+    (lease, reap)
+}
+
 pub struct Worker {
     pub queue: Queue,
     pub client: reqwest::Client,
     pub config: Config,
+    pub lease_duration: Duration,
+    pub reap_interval: Duration,
 }
 
 impl Worker {
@@ -134,11 +167,38 @@ impl Worker {
             .timeout(config.request_timeout)
             .build()
             .expect("HTTP client settings are valid");
+        let lease_duration = config.request_timeout.saturating_add(LEASE_MARGIN);
         Worker {
             queue,
             client,
             config,
+            lease_duration,
+            reap_interval: DEFAULT_REAP_INTERVAL,
         }
+    }
+
+    pub fn with_lease_duration(mut self, lease_duration: Duration) -> Self {
+        self.lease_duration = lease_duration;
+        self
+    }
+
+    pub fn with_reap_interval(mut self, reap_interval: Duration) -> Self {
+        self.reap_interval = reap_interval;
+        self
+    }
+
+    /// Return all in-flight jobs whose visibility lease has expired back to the main queue.
+    pub async fn reap_expired(&self) -> Result<usize, QueueError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let mut total = 0;
+        loop {
+            let moved = self.queue.requeue_expired(now_ms, REAP_BATCH_SIZE).await?;
+            total += moved;
+            if moved < REAP_BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Do one round of work. Returns `true` if a job was handled, `false` if the queue was empty.
@@ -147,37 +207,63 @@ impl Worker {
             .promote_due(Utc::now().timestamp_millis())
             .await?;
 
-        let Some(mut job) = self.queue.pop().await? else {
+        let lease_until_ms = Utc::now().timestamp_millis() + self.lease_duration.as_millis() as i64;
+        let Some(leased) = self.queue.claim(lease_until_ms).await? else {
             return Ok(false);
         };
-        if self.is_overtaken(&job).await? {
-            tracing::info!(id = %job.payload.id, case_id = %job.payload.case_id,
-                "dropped a hash.added that a newer change to the case has overtaken");
+        if self.is_overtaken(&leased).await? {
+            let acked = self.queue.ack(&leased).await?;
+            if acked {
+                tracing::info!(
+                    id = %leased.job.payload.id,
+                    case_id = %leased.job.payload.case_id,
+                    "dropped a hash.added that a newer change to the case has overtaken"
+                );
+            } else {
+                tracing::warn!(
+                    id = %leased.job.payload.id,
+                    "lease expired before stale hash.added could be acknowledged"
+                );
+            }
             return Ok(true);
         }
+        let mut job = leased.job.clone();
         job.attempt += 1;
         let id = job.payload.id;
         let event = job.payload.event.as_str();
 
         let entry = |stage| DeliveryLogEntry::new(job.payload.event, stage, job.attempt);
-        let log_entry = match deliver(&self.client, &self.config, &job.payload).await {
+        let (log_entry, owned) = match deliver(&self.client, &self.config, &job.payload).await {
             Outcome::Delivered => {
-                tracing::info!(%id, event, attempt = job.attempt, "webhook delivered");
-                entry(Stage::Delivered)
+                let owned = self.queue.ack(&leased).await?;
+                if owned {
+                    tracing::info!(%id, event, attempt = job.attempt, "webhook delivered");
+                }
+                (entry(Stage::Delivered), owned)
             }
             Outcome::Fail(reason) => {
-                tracing::error!(%id, event, %reason, "webhook failed for good, moved to dead letters");
-                self.queue.dead_letter(&job, &reason).await?;
-                entry(Stage::Failed).detail(reason)
+                let owned = self
+                    .queue
+                    .dead_letter_leased(&leased, &job, &reason)
+                    .await?;
+                if owned {
+                    tracing::error!(%id, event, %reason, "webhook failed for good, moved to dead letters");
+                }
+                (entry(Stage::Failed).detail(reason), owned)
             }
             Outcome::Retry(reason) if job.attempt >= self.config.max_attempts => {
                 let reason = format!(
                     "gave up after {} attempts, last error: {reason}",
                     job.attempt
                 );
-                tracing::error!(%id, event, %reason, "moved to dead letters");
-                self.queue.dead_letter(&job, &reason).await?;
-                entry(Stage::Failed).detail(reason)
+                let owned = self
+                    .queue
+                    .dead_letter_leased(&leased, &job, &reason)
+                    .await?;
+                if owned {
+                    tracing::error!(%id, event, %reason, "moved to dead letters");
+                }
+                (entry(Stage::Failed).detail(reason), owned)
             }
             Outcome::Retry(reason) => {
                 let wait = add_jitter(backoff_delay(
@@ -186,12 +272,26 @@ impl Worker {
                     self.config.max_delay,
                 ));
                 let wait_ms = wait.as_millis() as u64;
-                tracing::warn!(%id, event, attempt = job.attempt, %reason, wait_ms, "will retry");
                 let due = Utc::now().timestamp_millis() + wait_ms as i64;
-                self.queue.schedule_retry(&job, due).await?;
-                entry(Stage::Retrying).detail(reason).retry_in_ms(wait_ms)
+                let owned = self.queue.retry_leased(&leased, &job, due).await?;
+                if owned {
+                    tracing::warn!(%id, event, attempt = job.attempt, %reason, wait_ms, "will retry");
+                }
+                (
+                    entry(Stage::Retrying).detail(reason).retry_in_ms(wait_ms),
+                    owned,
+                )
             }
         };
+
+        if !owned {
+            tracing::warn!(
+                %id,
+                event,
+                "lease expired before job completion was recorded; reaper already re-queued it"
+            );
+            return Ok(true);
+        }
 
         // The history is only for showing progress, so a failure to write it
         // must never stop a delivery.
@@ -208,35 +308,64 @@ impl Worker {
     /// Whether this would block a fingerprint that has been withdrawn since. Checked before
     /// every try, because a withdrawal can be delivered while an older job waits for its
     /// retry. A `hash.removed` is always sent: it can only unblock.
-    async fn is_overtaken(&self, job: &Job) -> Result<bool, QueueError> {
+    async fn is_overtaken(&self, leased: &LeasedJob) -> Result<bool, QueueError> {
         let WebhookPayload {
             event,
             event_version,
             case_id,
             ..
-        } = job.payload;
+        } = leased.job.payload;
         if event != Event::HashAdded {
             return Ok(false);
         }
         match self.queue.newest_version(case_id).await {
             Ok(newest) => Ok(event_version < newest),
             Err(e) => {
-                // Already taken off the queue, so put it back rather than lose it.
-                self.queue
-                    .schedule_retry(job, Utc::now().timestamp_millis())
-                    .await?;
+                // Hand it back right away if Redis still answers; otherwise the lease expiry
+                // guarantees the reaper recovers it.
+                if let Err(requeue_err) = self
+                    .queue
+                    .retry_leased(leased, &leased.job, Utc::now().timestamp_millis())
+                    .await
+                {
+                    tracing::warn!(
+                        id = %leased.job.payload.id,
+                        error = %requeue_err,
+                        "could not release leased job immediately; lease reaper will recover it"
+                    );
+                }
                 Err(e)
             }
         }
     }
 
-    /// Keep working until `shutdown` turns true. A job being delivered is always
-    /// finished first, so stopping never loses a job mid-way.
+    /// Keep working until `shutdown` turns true. Sweeps expired leases on startup and
+    /// periodically thereafter. A job being delivered is always finished first, so stopping
+    /// never loses a job mid-way.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        match self.reap_expired().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(recovered = n, "recovered expired in-flight jobs on startup"),
+            Err(e) => tracing::error!(error = %e, "startup lease sweep failed"),
+        }
+        let mut last_reap = Instant::now();
+
         while !*shutdown.borrow() {
+            if last_reap.elapsed() >= self.reap_interval {
+                match self.reap_expired().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(recovered = n, "recovered expired in-flight jobs"),
+                    Err(e) => tracing::error!(error = %e, "lease sweep failed"),
+                }
+                last_reap = Instant::now();
+            }
+
             let rest = match self.tick().await {
                 Ok(true) => continue,
-                Ok(false) => self.config.idle_wait,
+                Ok(false) => {
+                    let until_reap = self.reap_interval.saturating_sub(last_reap.elapsed());
+                    self.config.idle_wait.min(until_reap)
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "queue problem, waiting a moment");
                     Duration::from_secs(2)
@@ -309,5 +438,21 @@ mod tests {
             );
         }
         assert_eq!(add_jitter(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn default_lease_exceeds_request_timeout_with_margin() {
+        let cfg = Config {
+            webhook_url: "http://localhost:9000/webhooks/unseen".into(),
+            secret: b"secret".to_vec(),
+            max_attempts: 4,
+            base_delay: S,
+            max_delay: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(10),
+            idle_wait: Duration::from_millis(250),
+        };
+        let default_lease = cfg.request_timeout.saturating_add(LEASE_MARGIN);
+        assert!(default_lease >= cfg.request_timeout + MIN_LEASE_MARGIN);
+        assert_eq!(default_lease, Duration::from_secs(30));
     }
 }
