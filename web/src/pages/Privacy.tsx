@@ -108,9 +108,12 @@ export default function Privacy() {
                 don't see it, and platforms never get it. The audit log records that you saved it, not what it says.
               </li>
               <li>
-                <strong>A reviewer's decision</strong>, if you send your case for review: who decided, when, and if it
-                was rejected, why. You see the reason on your case page. The reviewer can also write an internal note,
-                which is stored without the extra encryption and which your case page doesn't show.
+                <strong>A reviewer's decision</strong>, if you send your case for review: reviewers use individual
+                authenticated accounts (with assigned roles, optional authenticator-app MFA, and two-person approval
+                for high-risk cases involving active threats). We record who decided, when, and if it was rejected, why.
+                You see the reason on your case page. The reviewer can also write an internal note, which is stored
+                without the extra encryption and which your case page doesn't show. Auditors can view read-only audit
+                metadata only — never your complaint summary or fingerprints.
               </li>
               <li>
                 <strong>A case ID and timestamps</strong>, so a case can be found, expired and withdrawn.

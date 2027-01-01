@@ -1,9 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ApiError, type ReviewerSessionToken } from "../lib/api";
+import { ApiError, type ReviewerRole, type ReviewerSessionToken } from "../lib/api";
 
 export interface ReviewerSession {
   token: string;
+  /** Immutable reviewer UUID. */
   reviewerId: string;
+  username: string;
+  role: ReviewerRole;
+  scopes: string[];
   /** By this device's clock, in ms. */
   expiresAt: number;
 }
@@ -16,7 +20,7 @@ interface ReviewerSessionValue {
   ended: Ended;
   start: (token: ReviewerSessionToken) => void;
   signOut: () => void;
-  /** Runs a call with the current token. A refused token ends the session. */
+  /** Runs a call with the current token. A 401 ends the session immediately. */
   withToken: <T>(action: (token: string) => Promise<T>) => Promise<T>;
 }
 
@@ -30,7 +34,6 @@ const ReviewerSessionContext = createContext<ReviewerSessionValue | null>(null);
 export function ReviewerSessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<ReviewerSession | null>(null);
   const [ended, setEnded] = useState<Ended>(null);
-  // The newest session, for calls that finish after it changed.
   const current = useRef<ReviewerSession | null>(null);
 
   const replace = useCallback((next: ReviewerSession | null, why: Ended) => {
@@ -42,7 +45,14 @@ export function ReviewerSessionProvider({ children }: { children: ReactNode }) {
   const start = useCallback(
     (t: ReviewerSessionToken) =>
       replace(
-        { token: t.access_token, reviewerId: t.reviewer_id, expiresAt: Date.now() + t.expires_in * 1000 },
+        {
+          token: t.access_token,
+          reviewerId: t.reviewer_id,
+          username: t.username,
+          role: t.role,
+          scopes: t.scopes,
+          expiresAt: Date.now() + t.expires_in * 1000,
+        },
         null,
       ),
     [replace],

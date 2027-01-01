@@ -136,12 +136,22 @@ describe("complaint endpoints", () => {
 });
 
 describe("reviewer endpoints", () => {
-  it("signs in with the ID and key in the body only", async () => {
+  it("signs in with username, password and optional totp_code in the body only", async () => {
     const mock = answer(200, {});
-    await startReviewerSession("asha.r", "ab".repeat(32));
+    await startReviewerSession("asha.r", "correct-horse-battery-staple");
     const [url, init] = mock.mock.calls[0];
     expect(`${init.method} ${url}`).toBe("POST /api/auth/reviewer-session");
-    expect(JSON.parse(init.body as string)).toEqual({ reviewer_id: "asha.r", reviewer_key: "ab".repeat(32) });
+    expect(JSON.parse(init.body as string)).toEqual({
+      username: "asha.r",
+      password: "correct-horse-battery-staple",
+    });
+
+    await startReviewerSession("asha.r", "correct-horse-battery-staple", " 654321 ");
+    expect(JSON.parse(mock.mock.calls[1][1].body as string)).toEqual({
+      username: "asha.r",
+      password: "correct-horse-battery-staple",
+      totp_code: "654321",
+    });
   });
 
   it("reads the pending queue page by page, and one case, uncached", async () => {

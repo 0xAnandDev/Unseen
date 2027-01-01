@@ -10,7 +10,16 @@ import {
 } from "../lib/api";
 import { attestationSummary } from "../lib/attestation";
 import { formatCountdown } from "../lib/caseInfo";
-import { BANDS, groupByBand, mayShowMinor, triageText } from "../lib/review";
+import {
+  BANDS,
+  canInspectCases,
+  canViewAudit,
+  groupByBand,
+  mayShowMinor,
+  roleLabel,
+  triageText,
+} from "../lib/review";
+import { AuditPanel } from "./AuditPanel";
 import { CasePanel } from "./CasePanel";
 import { useReviewerSession, type ReviewerSession } from "./ReviewerSession";
 import { Time } from "./Time";
@@ -20,8 +29,13 @@ interface Message {
   text: string;
 }
 
+type Tab = "queue" | "audit";
+
 export function Console({ session }: { session: ReviewerSession }) {
   const { withToken, signOut } = useReviewerSession();
+  const inspectAllowed = canInspectCases(session.role);
+  const auditAllowed = canViewAudit(session.role);
+  const [tab, setTab] = useState<Tab>(session.role === "auditor" ? "audit" : "queue");
   const [cases, setCases] = useState<QueuedCase[] | null>(null);
   const [sort, setSort] = useState<QueueSort>("triage");
   const [cursor, setCursor] = useState<string | null>(null);
@@ -32,7 +46,6 @@ export function Console({ session }: { session: ReviewerSession }) {
   const [open, setOpen] = useState<ReviewCase | null>(null);
   const secondsLeft = useSecondsLeft(session.expiresAt);
 
-  // Only the newest load may change the list, so a slow answer can't bring a decided case back.
   const latest = useRef(0);
   const load = useCallback(
     async (from: string | null) => {
@@ -49,7 +62,13 @@ export function Console({ session }: { session: ReviewerSession }) {
         });
         setCursor(page.next_cursor);
       } catch (e) {
-        if (mine === latest.current) setQueueError(errorText(e));
+        if (mine === latest.current) {
+          setQueueError(
+            e instanceof ApiError && e.status === 403
+              ? "Your role does not have permission to view this queue."
+              : errorText(e),
+          );
+        }
       } finally {
         if (mine === latest.current) setLoading(null);
       }
@@ -59,20 +78,19 @@ export function Console({ session }: { session: ReviewerSession }) {
 
   const loadedSort = useRef<QueueSort | null>(null);
   useEffect(() => {
-    if (loadedSort.current === sort) return; // StrictMode runs effects twice in development
+    if (tab !== "queue") return;
+    if (loadedSort.current === sort) return;
     loadedSort.current = sort;
     void load(null);
-  }, [load, sort]);
+  }, [load, sort, tab]);
 
   function changeSort(next: QueueSort) {
     if (next === sort) return;
-    // The list and its cursor belong to the other order.
     setCases(null);
     setCursor(null);
     setSort(next);
   }
 
-  // The button that was pressed is gone after switching view, so move focus to the new one.
   const heading = useRef<HTMLHeadingElement>(null);
   const shown = open?.case_number ?? null;
   const before = useRef(shown);
@@ -85,12 +103,15 @@ export function Console({ session }: { session: ReviewerSession }) {
 
   /** Called from a click, never from an effect: each look at a case is written to the audit log. */
   async function openCase(caseNumber: string) {
+    if (!inspectAllowed) return;
     setOpening(caseNumber);
     setMsg(null);
     try {
       setOpen(await withToken((token) => getReviewCase(token, caseNumber)));
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 409 || e.status === 404)) {
+      if (e instanceof ApiError && e.status === 403) {
+        setMsg({ ok: false, text: "Your role does not allow opening case details." });
+      } else if (e instanceof ApiError && (e.status === 409 || e.status === 404)) {
         setMsg({ ok: false, text: `${caseNumber} is no longer open to reviewers. The person may have withdrawn it.` });
         void load(null);
       } else {
@@ -101,9 +122,10 @@ export function Console({ session }: { session: ReviewerSession }) {
     }
   }
 
-  function decided(caseNumber: string, message: Message) {
-    // Gone from the list even if the refresh fails.
-    setCases((old) => old?.filter((c) => c.case_number !== caseNumber) ?? null);
+  function decided(caseNumber: string, message: Message, keepInQueue: boolean) {
+    if (!keepInQueue) {
+      setCases((old) => old?.filter((c) => c.case_number !== caseNumber) ?? null);
+    }
     setOpen(null);
     setMsg(message);
     void load(null);
@@ -112,18 +134,28 @@ export function Console({ session }: { session: ReviewerSession }) {
   const row = (c: QueuedCase) => (
     <tr key={c.case_number}>
       <th scope="row">
-        <button
-          type="button"
-          className="review-open"
-          onClick={() => openCase(c.case_number)}
-          disabled={opening !== null}
-        >
-          {c.case_number}
-        </button>
+        {inspectAllowed ? (
+          <button
+            type="button"
+            className="review-open"
+            onClick={() => openCase(c.case_number)}
+            disabled={opening !== null}
+          >
+            {c.case_number}
+          </button>
+        ) : (
+          <span>{c.case_number}</span>
+        )}
       </th>
       <td className={mayShowMinor(c.attestation) ? "review-flag" : undefined}>
         {sort === "oldest" && <b>{BANDS.find((b) => b.band === c.triage?.band)?.label}: </b>}
         {triageText(c.triage)}
+        {c.awaiting_second_approval && (
+          <div>
+            <strong>Awaiting second approval</strong>
+            {c.first_approved_by ? ` (first: ${c.first_approved_by})` : ""}
+          </div>
+        )}
       </td>
       <td>{opening === c.case_number ? "Opening…" : <Time at={c.status_changed_at} />}</td>
       <td>{c.hash_count}</td>
@@ -138,14 +170,14 @@ export function Console({ session }: { session: ReviewerSession }) {
         <span className="pill">
           <i aria-hidden="true" />
           <span>
-            {session.reviewerId}, session ends in{" "}
+            {session.username} <strong className="role-badge">({roleLabel(session.role)})</strong>, session ends in{" "}
             <b className="clock" role="timer">
               {formatCountdown(secondsLeft)}
             </b>
           </span>
         </span>
         <div className="row">
-          {!open && (
+          {!open && tab === "queue" && (
             <button type="button" className="btn small" onClick={() => load(null)} disabled={loading !== null}>
               {loading === "refresh" ? "Loading…" : "Refresh"}
             </button>
@@ -156,26 +188,79 @@ export function Console({ session }: { session: ReviewerSession }) {
         </div>
       </div>
 
+      {!open && auditAllowed && (
+        <div className="row review-sort" role="tablist" aria-label="Reviewer console sections">
+          {session.role === "auditor" ? (
+            <>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "audit"}
+                className={`btn small${tab === "audit" ? " primary" : ""}`}
+                onClick={() => setTab("audit")}
+              >
+                Audit log
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "queue"}
+                className={`btn small${tab === "queue" ? " primary" : ""}`}
+                onClick={() => setTab("queue")}
+              >
+                Queue metadata
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "queue"}
+                className={`btn small${tab === "queue" ? " primary" : ""}`}
+                onClick={() => setTab("queue")}
+              >
+                Queue
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "audit"}
+                className={`btn small${tab === "audit" ? " primary" : ""}`}
+                onClick={() => setTab("audit")}
+              >
+                Audit log
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {open ? (
         <CasePanel
           key={open.case_number}
           details={open}
           reviewerId={session.reviewerId}
+          username={session.username}
+          role={session.role}
           headingRef={heading}
           onBack={() => setOpen(null)}
-          onDecided={(message) => decided(open.case_number, message)}
+          onDecided={(message, keepInQueue) => decided(open.case_number, message, keepInQueue)}
         />
+      ) : tab === "audit" && auditAllowed ? (
+        <AuditPanel />
       ) : (
         <>
-          <div className="step">Pending review</div>
+          <div className="step">{inspectAllowed ? "Pending review" : "Read-only queue metadata"}</div>
           <h2 className="panel-title review-heading" ref={heading} tabIndex={-1}>
-            Cases waiting for a decision
+            {inspectAllowed ? "Cases waiting for a decision" : "Queue metadata overview"}
           </h2>
           <p className="panel-intro">
-            {sort === "triage"
-              ? "Most urgent first, and longest waiting first within each group. Everything here is based on what the person answered."
-              : "Longest waiting first, whatever the priority."}{" "}
-            Opening a case is recorded in the audit log.
+            {inspectAllowed
+              ? sort === "triage"
+                ? "Most urgent first, and longest waiting first within each group. Opening a case is recorded in the audit log."
+                : "Longest waiting first, whatever the priority. Opening a case is recorded in the audit log."
+              : "Auditor view shows metadata only. Complaint decryption, hashes, and decision actions are disabled for this role."}
           </p>
           <div className="row review-sort" role="group" aria-label="Order of the queue">
             {(["triage", "oldest"] as const).map((s) => (

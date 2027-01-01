@@ -1,43 +1,68 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { errorText, useSecondsLeft } from "../case/CaseSession";
 import { ApiError, startReviewerSession } from "../lib/api";
 import { formatCountdown } from "../lib/caseInfo";
-import { checkReviewerId, checkReviewerKey } from "../lib/review";
+import { checkTotpCode, checkUsername } from "../lib/review";
 import { useReviewerSession } from "./ReviewerSession";
 
 export function ReviewerSignIn() {
   const { start, ended } = useReviewerSession();
-  const [reviewerId, setReviewerId] = useState("");
-  const [key, setKey] = useState("");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [mfaPrompted, setMfaPrompted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pausedUntil, setPausedUntil] = useState<number | null>(null);
   const secondsLeft = useSecondsLeft(pausedUntil);
   const paused = secondsLeft > 0;
+  const totpInput = useRef<HTMLInputElement>(null);
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     if (busy || paused) return;
     setError(null);
-    const id = checkReviewerId(reviewerId);
-    if (!id) {
-      setError("A reviewer ID has 1 to 64 letters, digits or the characters . _ - @");
+    const cleanUser = checkUsername(username);
+    if (!cleanUser) {
+      setError("A username has 1 to 64 letters, digits or the characters . _ - @");
       return;
     }
-    const cleanKey = checkReviewerKey(key);
-    if (!cleanKey) {
-      setError("That doesn't look like a reviewer key. It has 64 characters, 0 to 9 and a to f.");
+    if (!password) {
+      setError("Enter your password.");
+      return;
+    }
+    const cleanCode = checkTotpCode(totpCode);
+    if (cleanCode === false) {
+      setError("An authenticator code is 6 digits.");
+      return;
+    }
+    if (mfaPrompted && !cleanCode) {
+      setError("Enter the 6-digit code from your authenticator app.");
+      totpInput.current?.focus();
       return;
     }
     setBusy(true);
     try {
-      start(await startReviewerSession(id, cleanKey));
+      start(await startReviewerSession(cleanUser, password, cleanCode ?? undefined));
     } catch (err) {
       setBusy(false);
       if (err instanceof ApiError && err.status === 429 && err.retryAfter !== null) {
         setPausedUntil(Date.now() + err.retryAfter * 1000);
+        setError(
+          err.code === "account_locked"
+            ? "Too many failed sign-in attempts for this account."
+            : "Too many attempts from this connection.",
+        );
+      } else if (err instanceof ApiError && err.status === 401 && err.code === "mfa_required") {
+        setMfaPrompted(true);
+        setError("Enter the 6-digit code from your authenticator app to finish signing in.");
+        setTimeout(() => totpInput.current?.focus(), 0);
       } else if (err instanceof ApiError && err.status === 401) {
-        setError("Wrong reviewer key.");
+        setError(
+          mfaPrompted
+            ? "Invalid or already used authenticator code, or wrong password."
+            : "Wrong username or password.",
+        );
       } else {
         setError(errorText(err));
       }
@@ -47,7 +72,7 @@ export function ReviewerSignIn() {
   return (
     <div className="panel">
       <div className="step">Sign in</div>
-      <h2 className="panel-title">Open the review queue</h2>
+      <h2 className="panel-title">Open the reviewer console</h2>
       <p className="panel-intro">
         You stay signed in for 15 minutes, on this page only. Leaving, reloading or closing it signs you out.
       </p>
@@ -55,32 +80,46 @@ export function ReviewerSignIn() {
         <p className="notice" role="status">
           {ended === "expired"
             ? "Your 15 minutes are up, so you were signed out. Sign in again to carry on."
-            : "Your session is no longer valid, so you were signed out. Sign in again to carry on."}
+            : "Your session was revoked or is no longer valid, so you were signed out. Sign in again to carry on."}
         </p>
       )}
       <form className="withdraw" onSubmit={onSubmit}>
         <label className="field">
-          <span>Reviewer ID</span>
+          <span>Username</span>
           <input
-            value={reviewerId}
-            onChange={(e) => setReviewerId(e.target.value)}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
             placeholder="asha.r"
             required
             spellCheck={false}
             autoCapitalize="none"
-            autoComplete="off"
+            autoComplete="username"
           />
         </label>
         <label className="field">
-          <span>Reviewer key</span>
+          <span>Password</span>
           <input
             type="password"
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
             required
-            spellCheck={false}
-            autoCapitalize="none"
-            autoComplete="off"
+            autoComplete="current-password"
+          />
+        </label>
+        <label className="field">
+          <span>
+            Authenticator code{!mfaPrompted && <span className="optional"> (if MFA is enabled)</span>}
+          </span>
+          <input
+            ref={totpInput}
+            inputMode="numeric"
+            pattern="[0-9 ]*"
+            maxLength={12}
+            placeholder="123456"
+            value={totpCode}
+            onChange={(e) => setTotpCode(e.target.value)}
+            required={mfaPrompted}
+            autoComplete="one-time-code"
           />
         </label>
         <div className="row">
@@ -91,7 +130,7 @@ export function ReviewerSignIn() {
       </form>
       {paused && (
         <div className="notice bad">
-          <span role="alert">Too many attempts from this connection.</span>{" "}
+          <span role="alert">{error ?? "Too many attempts."}</span>{" "}
           <span>
             You can try again in{" "}
             <b className="clock" role="timer">
@@ -102,13 +141,13 @@ export function ReviewerSignIn() {
         </div>
       )}
       {error && !paused && (
-        <p className="error" role="alert">
+        <p className={mfaPrompted && error.includes("finish signing in") ? "notice" : "error"} role="alert">
           {error}
         </p>
       )}
       <p className="note">
-        Your reviewer ID is written to the audit log with every case you open or decide. All reviewers share one key, so
-        always use your own ID.
+        Accounts are individual and managed by CLI only. Every sign-in, case inspection and decision is written to the
+        tamper-evident audit log under your username.
       </p>
     </div>
   );

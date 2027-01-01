@@ -399,9 +399,17 @@ export const getMyDossier = (token: string) =>
 
 // ---------- Reviewer console ----------
 
+export type ReviewerRole = "reviewer" | "senior_reviewer" | "auditor";
+
 export interface ReviewerSessionToken extends CaseSessionToken {
-  /** As it will be recorded (lowercase). */
+  /** Immutable reviewer UUID. */
   reviewer_id: string;
+  /** Lowercase username. */
+  username: string;
+  /** Assigned RBAC role. */
+  role: ReviewerRole;
+  /** Granted session scopes. */
+  scopes: string[];
 }
 
 export type AttestationRecord = Attestation & { attested_at: string };
@@ -423,6 +431,11 @@ export interface QueuedCase {
   /** Worked out when the queue was loaded. null once the case is decided. */
   triage: { band: TriageBand; reasons: TriageReason[] } | null;
   attestation: AttestationRecord;
+  first_approved_by_id: string | null;
+  first_approved_by: string | null;
+  first_approved_at: string | null;
+  requires_second_approval: boolean;
+  awaiting_second_approval: boolean;
 }
 
 export interface ReviewQueue {
@@ -455,14 +468,20 @@ export interface ReviewCase {
   /** null while the case waits. */
   review: {
     reviewed_by: string;
+    reviewed_by_id: string | null;
     reviewed_at: string;
     rejection_code: RejectionCode | null;
     reason: string | null;
   } | null;
+  first_approved_by_id: string | null;
+  first_approved_by: string | null;
+  first_approved_at: string | null;
+  requires_second_approval: boolean;
+  awaiting_second_approval: boolean;
 }
 
 export type DecisionRequest =
-  | { decision: "approve" }
+  | { decision: "approve"; request_second_review?: boolean }
   | { decision: "reject"; rejection_code: RejectionCode; reason: string | null };
 
 export interface DecisionReceipt {
@@ -470,15 +489,37 @@ export interface DecisionReceipt {
   status: CaseStatus;
   reviewed_by: string;
   reviewed_at: string;
+  awaiting_second_approval: boolean;
+  first_approved_by: string | null;
+  first_approved_at: string | null;
   webhooks_queued: number;
 }
 
-/** POST /api/auth/reviewer-session: trade a reviewer ID and the shared key for a 15-minute token. */
-export const startReviewerSession = (reviewerId: string, reviewerKey: string) =>
-  call<ReviewerSessionToken>("/api/auth/reviewer-session", {
-    ...json({ reviewer_id: reviewerId, reviewer_key: reviewerKey }),
+export interface AuditEventView {
+  id: number;
+  occurred_at: string;
+  actor_type: string;
+  actor_id: string | null;
+  action: string;
+  case_number: string | null;
+  details: Record<string, unknown>;
+}
+
+export interface AuditPage {
+  events: AuditEventView[];
+  next_before_id: number | null;
+}
+
+/** POST /api/auth/reviewer-session: sign in with username, password and optional TOTP code. */
+export const startReviewerSession = (username: string, password: string, totpCode?: string) => {
+  const payload: { username: string; password: string; totp_code?: string } = { username, password };
+  const cleanCode = totpCode?.trim();
+  if (cleanCode) payload.totp_code = cleanCode;
+  return call<ReviewerSessionToken>("/api/auth/reviewer-session", {
+    ...json(payload),
     cache: "no-store",
   });
+};
 
 /** GET /api/review/cases: one page of cases waiting for review. A cursor only works with the sort it came from. */
 export const getReviewQueue = (token: string, sort: QueueSort, cursor: string | null = null) =>
@@ -498,3 +539,11 @@ export const decideCase = (token: string, caseNumber: string, decision: Decision
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     cache: "no-store",
   });
+
+/** GET /api/review/audit: paginated read-only audit metadata (senior_reviewer and auditor). */
+export const getReviewAudit = (token: string, opts: { limit?: number; beforeId?: number | null } = {}) => {
+  const params = new URLSearchParams();
+  params.set("limit", String(opts.limit ?? 50));
+  if (opts.beforeId != null) params.set("before_id", String(opts.beforeId));
+  return call<AuditPage>(`/api/review/audit?${params.toString()}`, bearer(token, "GET"));
+};
