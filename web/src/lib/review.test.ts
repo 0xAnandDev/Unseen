@@ -3,14 +3,19 @@ import type { Attestation, QueuedCase, ReviewCase, TriageBand, TriageReason } fr
 import { attestationRows, attestationSummary } from "./attestation";
 import { rejectionText } from "./caseInfo";
 import {
-  checkReviewerId,
-  checkReviewerKey,
+  canDecideCases,
+  canFinalizeSecondApproval,
+  canInspectCases,
+  canViewAudit,
+  checkTotpCode,
+  checkUsername,
   conflictText,
   groupByBand,
   mayShowMinor,
   noteProblem,
   receiptText,
   REJECTIONS,
+  roleLabel,
   triageText,
 } from "./review";
 
@@ -25,14 +30,43 @@ const attestation: Attestation = {
 };
 
 describe("reviewer sign-in", () => {
-  it("takes the IDs the API takes", () => {
-    expect(checkReviewerId(" Asha.R_1-x@unseen ")).toBe("Asha.R_1-x@unseen");
-    for (const bad of ["", "  ", "asha r", "आशा", "a".repeat(65)]) expect(checkReviewerId(bad)).toBeNull();
+  it("normalizes valid usernames and refuses invalid ones", () => {
+    expect(checkUsername(" Asha.R_1-x@unseen ")).toBe("asha.r_1-x@unseen");
+    for (const bad of ["", "  ", "asha r", "आशा", "a".repeat(65)]) expect(checkUsername(bad)).toBeNull();
   });
 
-  it("takes 64 hex characters as a key", () => {
-    expect(checkReviewerKey(` ${"aB".repeat(32)}\n`)).toBe("aB".repeat(32));
-    for (const bad of ["", "a".repeat(63), "a".repeat(65), "g".repeat(64)]) expect(checkReviewerKey(bad)).toBeNull();
+  it("checks optional 6-digit TOTP codes", () => {
+    expect(checkTotpCode("")).toBeNull();
+    expect(checkTotpCode("   ")).toBeNull();
+    expect(checkTotpCode("123 456")).toBe("123456");
+    for (const bad of ["12345", "1234567", "12ab56"]) expect(checkTotpCode(bad)).toBe(false);
+  });
+});
+
+describe("reviewer roles", () => {
+  it("maps permissions and labels correctly", () => {
+    expect(roleLabel("reviewer")).toBe("Reviewer");
+    expect(roleLabel("senior_reviewer")).toBe("Senior reviewer");
+    expect(roleLabel("auditor")).toBe("Auditor");
+
+    expect([canInspectCases("reviewer"), canDecideCases("reviewer"), canViewAudit("reviewer"), canFinalizeSecondApproval("reviewer")]).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ]);
+    expect([
+      canInspectCases("senior_reviewer"),
+      canDecideCases("senior_reviewer"),
+      canViewAudit("senior_reviewer"),
+      canFinalizeSecondApproval("senior_reviewer"),
+    ]).toEqual([true, true, true, true]);
+    expect([canInspectCases("auditor"), canDecideCases("auditor"), canViewAudit("auditor"), canFinalizeSecondApproval("auditor")]).toEqual([
+      false,
+      false,
+      true,
+      false,
+    ]);
   });
 });
 
@@ -86,18 +120,35 @@ describe("the queue", () => {
 });
 
 describe("what happened to a case", () => {
-  const receipt = { case_number: "UNS-1", reviewed_by: "asha.r", reviewed_at: "2026-12-26T06:00:00Z" };
+  const receipt = {
+    case_number: "UNS-1",
+    reviewed_by: "asha.r",
+    reviewed_at: "2026-12-26T06:00:00Z",
+    awaiting_second_approval: false,
+    first_approved_by: null,
+    first_approved_at: null,
+  };
 
-  it("says how many webhooks an approval queued", () => {
+  it("says how many webhooks an approval queued or when dual control is pending", () => {
     expect(receiptText({ ...receipt, status: "approved", webhooks_queued: 1 })).toContain("1 hash.added webhook queued");
     expect(receiptText({ ...receipt, status: "approved", webhooks_queued: 3 })).toContain("3 hash.added webhooks queued");
     expect(receiptText({ ...receipt, status: "rejected", webhooks_queued: 0 })).toContain("Nothing was sent");
+    expect(
+      receiptText({
+        ...receipt,
+        status: "pending_review",
+        awaiting_second_approval: true,
+        first_approved_by: "asha.r",
+        first_approved_at: "2026-12-26T06:00:00Z",
+        webhooks_queued: 0,
+      }),
+    ).toContain("Awaiting a second distinct senior reviewer");
   });
 
   it("names who was faster, when that is known", () => {
-    const now = { status: "approved", review: { ...receipt, reason: null } } as unknown as ReviewCase;
+    const now = { status: "approved", review: { ...receipt, reviewed_by_id: "u1", reason: null } } as unknown as ReviewCase;
     expect(conflictText("UNS-1", now, "ted")).toContain("already approved by asha.r");
-    expect(conflictText("UNS-1", now, "asha.r")).toContain("already approved under your reviewer ID");
+    expect(conflictText("UNS-1", now, "asha.r")).toContain("already approved by you");
     expect(conflictText("UNS-1", null, "ted")).toContain("no longer waiting");
   });
 });

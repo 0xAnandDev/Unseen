@@ -1272,7 +1272,7 @@
         "tags": [
           "review"
         ],
-        "summary": "Sign in as a reviewer. Returns a 15-minute reviewer session token.",
+        "summary": "Sign in as an individual reviewer. Returns a 15-minute reviewer session token.",
         "operationId": "reviewer_session",
         "requestBody": {
           "content": {
@@ -1303,18 +1303,8 @@
               }
             }
           },
-          "400": {
-            "description": "The key is right but `reviewer_id` is empty, too long or has other characters",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
           "401": {
-            "description": "Wrong reviewer key (`code`: `unauthorized`)",
+            "description": "Wrong username or password (`unauthorized`), or authenticator code required (`mfa_required`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1337,7 +1327,24 @@
             }
           },
           "429": {
-            "$ref": "#/components/responses/RateLimited"
+            "description": "Too many requests from this address (`rate_limited`), or account locked after failed attempts (`account_locked`). See `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds until sign-in is possible again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         },
         "x-rate-limit-tier": {
@@ -1674,6 +1681,123 @@
         }
       }
     },
+    "/api/review/audit": {
+      "get": {
+        "tags": [
+          "review"
+        ],
+        "summary": "Read-only paginated audit log metadata for `senior_reviewer` and `auditor`.",
+        "operationId": "list_audit",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Entries per page, 1 to 100. Default 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 100,
+              "minimum": 1
+            },
+            "example": 50
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "description": "Return entries with `id < before_id` (descending pagination).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "description": "Filter by exact audit action, e.g. `case.status_changed`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "case_number",
+            "in": "query",
+            "description": "Filter by case number.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of audit events, newest first",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid `limit` or `before_id`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid reviewer session (`code`: `invalid_token`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `review:audit` (`insufficient_scope`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "reviewer_session": [
+              "review:audit"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": [
@@ -1800,6 +1924,67 @@
           "attested_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "AuditEventView": {
+        "type": "object",
+        "description": "Safe, read-only audit event metadata: no IP HMAC, no hashes, no plaintext complaint text.",
+        "required": [
+          "id",
+          "occurred_at",
+          "actor_type",
+          "action",
+          "details"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "actor_type": {
+            "type": "string"
+          },
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action": {
+            "type": "string"
+          },
+          "case_number": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {}
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": [
+          "events"
+        ],
+        "properties": {
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEventView"
+            }
+          },
+          "next_before_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -2184,12 +2369,13 @@
       },
       "DecisionReceipt": {
         "type": "object",
-        "description": "A decision that was made.",
+        "description": "A decision that was made (or a first approval awaiting a second senior reviewer).",
         "required": [
           "case_number",
           "status",
           "reviewed_by",
           "reviewed_at",
+          "awaiting_second_approval",
           "webhooks_queued"
         ],
         "properties": {
@@ -2199,7 +2385,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/CaseStatus",
-            "description": "`approved` or `rejected`."
+            "description": "`pending_review` (awaiting second approval), `approved`, or `rejected`."
           },
           "reviewed_by": {
             "type": "string",
@@ -2209,9 +2395,26 @@
             "type": "string",
             "format": "date-time"
           },
+          "awaiting_second_approval": {
+            "type": "boolean",
+            "description": "True when this call recorded the first approval of a dual-control case."
+          },
+          "first_approved_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
           "webhooks_queued": {
             "type": "integer",
-            "description": "`hash.added` webhooks saved with the decision, to be sent within moments: one per\nfingerprint when approved, 0 when rejected.",
+            "description": "`hash.added` webhooks saved with the decision: one per fingerprint when finalized as\n`approved`, 0 when awaiting second approval or rejected.",
             "minimum": 0
           }
         }
@@ -2244,6 +2447,13 @@
             "description": "The reviewer's own words, never shown to the person. Required to reject with `other`,\notherwise optional. Stored readable next to the case (unlike the complaint, which is\nencrypted), so keep personal details out of it.",
             "example": "The attestation and the complaint contradict each other",
             "maxLength": 1000
+          },
+          "request_second_review": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional on approval: require a second distinct senior reviewer to finalize."
           }
         },
         "additionalProperties": false
@@ -2462,6 +2672,7 @@
           "unsupported_media_type",
           "payload_too_large",
           "unauthorized",
+          "mfa_required",
           "invalid_token",
           "insufficient_scope",
           "not_found",
@@ -2469,6 +2680,7 @@
           "unprocessable",
           "rate_limited",
           "case_locked",
+          "account_locked",
           "internal",
           "unavailable",
           "queue_unavailable"
@@ -2703,7 +2915,9 @@
           "status_changed_at",
           "hash_count",
           "has_complaint",
-          "attestation"
+          "attestation",
+          "requires_second_approval",
+          "awaiting_second_approval"
         ],
         "properties": {
           "case_number": {
@@ -2744,6 +2958,37 @@
           },
           "attestation": {
             "$ref": "#/components/schemas/AttestationRecord"
+          },
+          "first_approved_by_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "First approver ID when dual-control approval has started."
+          },
+          "first_approved_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First approver username when dual-control approval has started."
+          },
+          "first_approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the first approval was recorded."
+          },
+          "requires_second_approval": {
+            "type": "boolean",
+            "description": "True when the case requires a second distinct senior reviewer approval."
+          },
+          "awaiting_second_approval": {
+            "type": "boolean",
+            "description": "True when awaiting a second approval while still `pending_review`."
           }
         }
       },
@@ -2792,7 +3037,9 @@
           "created_at",
           "status_changed_at",
           "hashes",
-          "attestation"
+          "attestation",
+          "requires_second_approval",
+          "awaiting_second_approval"
         ],
         "properties": {
           "case_id": {
@@ -2845,6 +3092,35 @@
                 "type": "null"
               }
             ]
+          },
+          "first_approved_by_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "First approver details when dual-control approval has been recorded."
+          },
+          "first_approved_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_approved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "requires_second_approval": {
+            "type": "boolean",
+            "description": "True when the case requires two distinct reviewers to finalize approval."
+          },
+          "awaiting_second_approval": {
+            "type": "boolean",
+            "description": "True when the first approval is recorded and the case awaits a second senior reviewer."
           }
         }
       },
@@ -2883,6 +3159,14 @@
             "type": "string",
             "example": "asha.r"
           },
+          "reviewed_by_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Immutable reviewer UUID for decisions made after individual identities were added."
+          },
           "reviewed_at": {
             "type": "string",
             "format": "date-time"
@@ -2910,22 +3194,40 @@
       "ReviewerCredentials": {
         "type": "object",
         "required": [
-          "reviewer_id",
-          "reviewer_key"
+          "username",
+          "password"
         ],
         "properties": {
-          "reviewer_id": {
+          "username": {
             "type": "string",
-            "description": "Who is signing in, as it should appear in the audit log. 1 to 64 letters, digits or\n`. _ - @`; stored in lowercase.",
+            "description": "Reviewer username (1 to 64 letters, digits or `. _ - @`; stored lowercase).",
             "example": "asha.r",
             "maxLength": 64,
             "minLength": 1
           },
-          "reviewer_key": {
+          "password": {
             "type": "string",
-            "description": "The shared reviewer key (`REVIEWER_API_KEY`), 64 hex characters."
+            "description": "Reviewer account password."
+          },
+          "totp_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "6-digit TOTP authenticator code. Required when the account has MFA enabled.",
+            "example": "123456"
           }
-        }
+        },
+        "additionalProperties": false
+      },
+      "ReviewerRole": {
+        "type": "string",
+        "description": "Reviewer RBAC roles.",
+        "enum": [
+          "reviewer",
+          "senior_reviewer",
+          "auditor"
+        ]
       },
       "ReviewerSessionToken": {
         "type": "object",
@@ -2934,12 +3236,15 @@
           "access_token",
           "token_type",
           "expires_in",
-          "reviewer_id"
+          "reviewer_id",
+          "username",
+          "role",
+          "scopes"
         ],
         "properties": {
           "access_token": {
             "type": "string",
-            "description": "A JWT (`HS256`, `aud` = `unseen-reviewer`, `sub` = reviewer ID, `scope` =\n`[\"review:read\", \"review:write\"]`). Send it as `Authorization: Bearer <access_token>`."
+            "description": "A JWT (`HS256`, `aud` = `unseen-reviewer`, `sub` = immutable reviewer UUID).\nSend it as `Authorization: Bearer <access_token>`."
           },
           "token_type": {
             "type": "string",
@@ -2954,8 +3259,24 @@
           },
           "reviewer_id": {
             "type": "string",
-            "description": "The reviewer ID as it will be recorded.",
+            "format": "uuid",
+            "description": "Immutable reviewer UUID."
+          },
+          "username": {
+            "type": "string",
+            "description": "Reviewer username (lowercase).",
             "example": "asha.r"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ReviewerRole",
+            "description": "Assigned RBAC role."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes granted to this session."
           }
         }
       },
@@ -3392,7 +3713,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "A 15-minute reviewer session from `POST /api/auth/reviewer-session`. Scopes: `review:read`, `review:write`"
+        "description": "A 15-minute reviewer session from `POST /api/auth/reviewer-session`. Scopes: `review:read`, `review:write`, `review:approve_second`, `review:audit`"
       },
       "secret_key": {
         "type": "apiKey",

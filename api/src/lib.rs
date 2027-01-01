@@ -49,7 +49,7 @@ use crate::cases::CaseStatus;
 use crate::crypto::{ComplaintKey, check_distinct};
 use crate::error::{ApiError, ErrorCode, error_response};
 use crate::limits::RateLimits;
-use crate::reviewer::{ReviewerApiKey, ReviewerJwtKey};
+use crate::reviewer::ReviewerJwtKey;
 use crate::session::CaseJwtKey;
 
 /// The largest request body the API reads: 32 KiB. A case with ten fingerprints and an
@@ -75,17 +75,14 @@ pub struct AuthSettings {
     /// Signs case session tokens (`JWT_CASE_KEY`, 64 hex characters). Changing it
     /// ends every open case session.
     pub case_jwt_key: CaseJwtKey,
-    /// What reviewers sign in with (`REVIEWER_API_KEY`), kept only as a digest.
-    pub reviewer_api_key: ReviewerApiKey,
     /// Signs reviewer session tokens (`JWT_REVIEWER_KEY`). Changing it ends every open
     /// reviewer session.
     pub reviewer_jwt_key: ReviewerJwtKey,
 }
 
 impl AuthSettings {
-    /// Read `JWT_CASE_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY`. All are required, and
-    /// they must differ from each other and from `COMPLAINT_ENC_KEY`: the API won't start
-    /// otherwise.
+    /// Read `JWT_CASE_KEY` and `JWT_REVIEWER_KEY`. Both are required, and they must differ
+    /// from each other and from `COMPLAINT_ENC_KEY`: the API won't start otherwise.
     pub fn from_env() -> Result<Self, String> {
         let get = |name: &str| std::env::var(name).unwrap_or_default();
         let required = |name: &str| {
@@ -97,17 +94,11 @@ impl AuthSettings {
         };
         let settings = AuthSettings {
             case_jwt_key: CaseJwtKey::from_hex(&required("JWT_CASE_KEY")?)?,
-            reviewer_api_key: ReviewerApiKey::from_hex(&required("REVIEWER_API_KEY")?)?,
             reviewer_jwt_key: ReviewerJwtKey::from_hex(&required("JWT_REVIEWER_KEY")?)?,
         };
         check_distinct(
-            &[
-                "JWT_CASE_KEY",
-                "COMPLAINT_ENC_KEY",
-                "REVIEWER_API_KEY",
-                "JWT_REVIEWER_KEY",
-            ]
-            .map(|name| (name, get(name))),
+            &["JWT_CASE_KEY", "COMPLAINT_ENC_KEY", "JWT_REVIEWER_KEY"]
+                .map(|name| (name, get(name))),
         )?;
         Ok(settings)
     }
@@ -116,14 +107,13 @@ impl AuthSettings {
     pub fn random() -> Self {
         AuthSettings {
             case_jwt_key: CaseJwtKey::generate(),
-            reviewer_api_key: ReviewerApiKey::generate(),
             reviewer_jwt_key: ReviewerJwtKey::generate(),
         }
     }
 }
 
-/// Settings for cases and the audit log.
-#[derive(Clone, Default)]
+/// Settings for cases, review policy, and the audit log.
+#[derive(Clone)]
 pub struct CaseSettings {
     /// Sandbox (demo) cases expire this many hours after they were made (`CASE_TTL_HOURS`).
     /// `None` keeps them until withdrawn.
@@ -131,15 +121,36 @@ pub struct CaseSettings {
     /// Key for the HMAC of visitors' IPs in the audit log (`AUDIT_IP_KEY`).
     /// `None` records no IP information at all.
     pub audit_ip_key: Option<Vec<u8>>,
+    /// Require two distinct reviewers (second must be `senior_reviewer`) to approve cases
+    /// marked `active_threat = true` (`TWO_PERSON_APPROVAL_ACTIVE_THREAT`, default `true`).
+    pub two_person_active_threat: bool,
+}
+
+impl Default for CaseSettings {
+    fn default() -> Self {
+        CaseSettings {
+            sandbox_ttl_hours: None,
+            audit_ip_key: None,
+            two_person_active_threat: true,
+        }
+    }
 }
 
 impl CaseSettings {
-    /// Read `CASE_TTL_HOURS` and `AUDIT_IP_KEY`. Empty counts as unset.
+    /// Read `CASE_TTL_HOURS`, `AUDIT_IP_KEY`, and `TWO_PERSON_APPROVAL_ACTIVE_THREAT`.
     pub fn from_env() -> Self {
         let get = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let two_person_active_threat = !matches!(
+            get("TWO_PERSON_APPROVAL_ACTIVE_THREAT")
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("false" | "0" | "no" | "off")
+        );
         CaseSettings {
             sandbox_ttl_hours: get("CASE_TTL_HOURS").and_then(|h| h.trim().parse().ok()),
             audit_ip_key: get("AUDIT_IP_KEY").map(|k| k.trim().as_bytes().to_vec()),
+            two_person_active_threat,
         }
     }
 }
@@ -249,6 +260,7 @@ pub fn app(state: AppState) -> Router {
         .route("/review/cases", get(review::list_cases))
         .route("/review/cases/{case_number}", get(review::get_case))
         .route("/review/cases/{case_number}/decision", post(review::decide))
+        .route("/review/audit", get(review::list_audit))
         .route("/openapi.json", get(openapi::openapi_json))
         // `route_layer`: only matched routes are counted, and the route is known.
         .route_layer(middleware::from_fn_with_state(limits, limits::enforce));

@@ -9,11 +9,14 @@ import {
   type DecisionRequest,
   type RejectionCode,
   type ReviewCase,
+  type ReviewerRole,
 } from "../lib/api";
 import { attestationRows } from "../lib/attestation";
 import { describeStatus } from "../lib/caseInfo";
 import { categoryLabel, charCount } from "../lib/complaint";
 import {
+  canDecideCases,
+  canFinalizeSecondApproval,
   conflictText,
   MAX_REASON,
   mayShowMinor,
@@ -28,16 +31,20 @@ import { Time } from "./Time";
 export function CasePanel({
   details,
   reviewerId,
+  username,
+  role,
   headingRef,
   onBack,
   onDecided,
 }: {
   details: ReviewCase;
   reviewerId: string;
+  username: string;
+  role: ReviewerRole;
   headingRef: Ref<HTMLHeadingElement>;
   onBack: () => void;
-  /** The case is no longer waiting: decided here, or by someone else first. */
-  onDecided: (message: { ok: boolean; text: string }) => void;
+  /** `keepInQueue` is true when a first approval leaves the case in `pending_review`. */
+  onDecided: (message: { ok: boolean; text: string }, keepInQueue: boolean) => void;
 }) {
   const status = describeStatus(details.status);
   const count = details.hashes.length;
@@ -46,7 +53,7 @@ export function CasePanel({
       <button type="button" className="btn small review-back" onClick={onBack}>
         Back to the queue
       </button>
-      <div className="step">{status.label}</div>
+      <div className="step">{details.awaiting_second_approval ? "Awaiting second approval" : status.label}</div>
       <h2 className="case-status review-heading" ref={headingRef} tabIndex={-1}>
         <i className={status.tone} aria-hidden="true" />
         {details.case_number}
@@ -69,6 +76,14 @@ export function CasePanel({
           <dd>{count}</dd>
         </div>
       </dl>
+
+      {details.awaiting_second_approval && details.first_approved_by && details.first_approved_at && (
+        <p className="notice" role="status">
+          <strong>Awaiting second approval.</strong> First approved by {details.first_approved_by} on{" "}
+          <Time at={details.first_approved_at} />. A different senior reviewer must finalize approval before any
+          webhook is sent.
+        </p>
+      )}
 
       <section className="review-block">
         <h3>Attestation</h3>
@@ -116,6 +131,11 @@ export function CasePanel({
         <section className="review-block">
           <h3>Decision</h3>
           <dl className="complaint-read">
+            {details.first_approved_by && details.first_approved_at && (
+              <Row term="First approved">
+                <Time at={details.first_approved_at} /> by {details.first_approved_by}
+              </Row>
+            )}
             <Row term={status.label}>
               <Time at={details.review.reviewed_at} /> by {details.review.reviewed_by}
             </Row>
@@ -125,15 +145,21 @@ export function CasePanel({
             {details.review.reason && <Row term="Internal note">{details.review.reason}</Row>}
           </dl>
         </section>
-      ) : (
+      ) : canDecideCases(role) ? (
         <Decide
           caseNumber={details.case_number}
           count={count}
           minor={mayShowMinor(details.attestation)}
           reviewerId={reviewerId}
+          username={username}
+          role={role}
+          awaitingSecond={details.awaiting_second_approval}
+          requiresSecond={details.requires_second_approval}
+          firstApprovedById={details.first_approved_by_id}
+          firstApprovedBy={details.first_approved_by}
           onDecided={onDecided}
         />
-      )}
+      ) : null}
     </>
   );
 }
@@ -173,14 +199,25 @@ function Decide({
   count,
   minor,
   reviewerId,
+  username,
+  role,
+  awaitingSecond,
+  requiresSecond,
+  firstApprovedById,
+  firstApprovedBy,
   onDecided,
 }: {
   caseNumber: string;
   count: number;
-  /** May show someone under 18: can only be rejected. */
   minor: boolean;
   reviewerId: string;
-  onDecided: (message: { ok: boolean; text: string }) => void;
+  username: string;
+  role: ReviewerRole;
+  awaitingSecond: boolean;
+  requiresSecond: boolean;
+  firstApprovedById: string | null;
+  firstApprovedBy: string | null;
+  onDecided: (message: { ok: boolean; text: string }, keepInQueue: boolean) => void;
 }) {
   const { withToken } = useReviewerSession();
   const [step, setStep] = useState<null | "approve" | "reject">(null);
@@ -188,23 +225,32 @@ function Decide({
   const [error, setError] = useState<string | null>(null);
   const [code, setCode] = useState<RejectionCode | "">(minor ? "possible_minor" : "");
   const [note, setNote] = useState("");
+  const [requestSecond, setRequestSecond] = useState(false);
   const [tried, setTried] = useState(false);
   const select = useRef<HTMLSelectElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const id = useId();
   const problem = tried ? noteProblem(code, note) : null;
 
+  const isSelfFirstApproval = awaitingSecond && firstApprovedById === reviewerId;
+  const secondApprovalBlocked = awaitingSecond && (!canFinalizeSecondApproval(role) || isSelfFirstApproval);
+  const approveDisabled = minor || secondApprovalBlocked;
+
   async function decide(request: DecisionRequest) {
     setBusy(true);
     setError(null);
     try {
       const receipt = await withToken((token) => decideCase(token, caseNumber, request));
-      onDecided({ ok: true, text: receiptText(receipt) });
+      onDecided({ ok: true, text: receiptText(receipt) }, receipt.awaiting_second_approval);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        // Someone was faster. Find out what happened, if reviewers may still see the case.
         const now = await withToken((token) => getReviewCase(token, caseNumber)).catch(() => null);
-        onDecided({ ok: false, text: conflictText(caseNumber, now, reviewerId) });
+        onDecided({ ok: false, text: conflictText(caseNumber, now, username) }, false);
+        return;
+      }
+      if (e instanceof ApiError && e.status === 403) {
+        setError(e.message || "Your role does not allow finalizing this decision.");
+        setBusy(false);
         return;
       }
       setError(
@@ -232,6 +278,12 @@ function Decide({
   }
 
   const hashes = count === 1 ? "1 hash" : `${count} hashes`;
+  const approveLabel = awaitingSecond
+    ? "Finalize second approval"
+    : requiresSecond || requestSecond
+      ? "Record first approval"
+      : "Approve";
+
   return (
     <section className="review-block">
       <h3>Decision</h3>
@@ -242,6 +294,25 @@ function Decide({
               This case can't be approved, because it may show someone under 18. Reject it as{" "}
               <b>{rejectionLabel("possible_minor")}</b>: the person is then shown the services made for this.
             </p>
+          ) : isSelfFirstApproval ? (
+            <p className="notice" id={`${id}-dual`}>
+              You recorded the first approval on this case. A different senior reviewer must finalize it.
+            </p>
+          ) : secondApprovalBlocked ? (
+            <p className="notice" id={`${id}-dual`}>
+              First approved by {firstApprovedBy ?? "another reviewer"}. A senior reviewer must finalize this second
+              approval.
+            </p>
+          ) : awaitingSecond ? (
+            <p className="note">
+              First approved by {firstApprovedBy ?? "another reviewer"}. Finalizing sends the {hashes} to partner
+              platforms.
+            </p>
+          ) : requiresSecond ? (
+            <p className="note">
+              This high-risk case requires two-person approval. Your approval keeps it in{" "}
+              <code>pending_review</code> until a distinct senior reviewer finalizes it.
+            </p>
           ) : (
             <p className="note">
               Approving sends the {count === 1 ? "hash" : "hashes"} to partner platforms. Rejecting sends nothing. If what
@@ -249,15 +320,25 @@ function Decide({
               once, and reviewers can't undo it.
             </p>
           )}
+          {!minor && !awaitingSecond && !requiresSecond && (
+            <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <input
+                type="checkbox"
+                checked={requestSecond}
+                onChange={(e) => setRequestSecond(e.target.checked)}
+              />
+              <span>Request a second review from a senior reviewer before sending webhooks</span>
+            </label>
+          )}
           <div className="row dossier-actions">
             <button
               type="button"
               className="btn primary"
               onClick={() => setStep("approve")}
-              disabled={minor}
-              aria-describedby={minor ? `${id}-minor` : undefined}
+              disabled={approveDisabled}
+              aria-describedby={minor ? `${id}-minor` : secondApprovalBlocked ? `${id}-dual` : undefined}
             >
-              Approve
+              {approveLabel}
             </button>
             <button type="button" className="btn danger" onClick={() => setStep("reject")}>
               Reject
@@ -268,10 +349,22 @@ function Decide({
       {step === "approve" && (
         <div className="review-confirm">
           <Confirm
-            question={`Approve ${caseNumber} and send ${hashes} to partner platforms?`}
-            yes={busy ? "Approving…" : "Yes, approve it"}
+            question={
+              awaitingSecond
+                ? `Finalize second approval for ${caseNumber} and send ${hashes} to partner platforms?`
+                : requiresSecond || requestSecond
+                  ? `Record first approval for ${caseNumber}? No webhook is sent until a distinct senior reviewer finalizes it.`
+                  : `Approve ${caseNumber} and send ${hashes} to partner platforms?`
+            }
+            yes={busy ? "Saving…" : awaitingSecond ? "Yes, finalize approval" : "Yes, approve it"}
             busy={busy}
-            onYes={() => decide({ decision: "approve" })}
+            onYes={() =>
+              decide(
+                requestSecond && !awaitingSecond && !requiresSecond
+                  ? { decision: "approve", request_second_review: true }
+                  : { decision: "approve" },
+              )
+            }
             onNo={cancel}
           />
         </div>

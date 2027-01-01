@@ -23,6 +23,8 @@ pub enum Purpose {
     Complaint,
     /// `case_reports`
     Reports,
+    /// `reviewers.totp_secret_enc`
+    ReviewerTotp,
 }
 
 impl Purpose {
@@ -31,6 +33,7 @@ impl Purpose {
         match self {
             Purpose::Complaint => b"unseen/case-complaint",
             Purpose::Reports => b"unseen/case-reports",
+            Purpose::ReviewerTotp => b"unseen/reviewer-totp",
         }
     }
 }
@@ -271,16 +274,16 @@ mod tests {
     }
 
     #[test]
-    fn complaints_and_reports_cannot_stand_in_for_each_other() {
+    fn complaints_reports_and_totp_cannot_stand_in_for_each_other() {
         let key = ComplaintKey::generate();
-        let case = Uuid::new_v4();
-        for (from, to) in [
-            (Purpose::Complaint, Purpose::Reports),
-            (Purpose::Reports, Purpose::Complaint),
-        ] {
-            let sealed = key.seal(from, case, b"private").unwrap();
-            assert_eq!(key.open(from, case, &sealed).unwrap(), b"private");
-            assert_eq!(key.open(to, case, &sealed), Err(CryptoError::Decrypt));
+        let id = Uuid::new_v4();
+        let purposes = [Purpose::Complaint, Purpose::Reports, Purpose::ReviewerTotp];
+        for from in purposes {
+            let sealed = key.seal(from, id, b"private").unwrap();
+            assert_eq!(key.open(from, id, &sealed).unwrap(), b"private");
+            for to in purposes.into_iter().filter(|p| *p != from) {
+                assert_eq!(key.open(to, id, &sealed), Err(CryptoError::Decrypt));
+            }
         }
     }
 

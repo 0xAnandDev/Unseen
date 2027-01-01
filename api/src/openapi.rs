@@ -76,6 +76,7 @@ Demo only: not connected to real platforms.",
         review::list_cases,
         review::get_case,
         review::decide,
+        review::list_audit,
         openapi_json,
     ),
     components(schemas(ErrorBody, ErrorCode, cases::CaseStatus)),
@@ -199,7 +200,7 @@ impl Modify for Conventions {
                     .bearer_format("JWT")
                     .description(Some(
                         "A 15-minute reviewer session from `POST /api/auth/reviewer-session`. \
-                         Scopes: `review:read`, `review:write`",
+                         Scopes: `review:read`, `review:write`, `review:approve_second`, `review:audit`",
                     ))
                     .build(),
             ),
@@ -337,6 +338,7 @@ mod tests {
             ("get", "/api/review/cases"),
             ("get", "/api/review/cases/{case_number}"),
             ("post", "/api/review/cases/{case_number}/decision"),
+            ("get", "/api/review/audit"),
             ("get", "/api/openapi.json"),
         ];
         let paths = doc["paths"].as_object().unwrap();
@@ -419,6 +421,7 @@ mod tests {
                 "/api/review/cases/{case_number}/decision",
                 "review:write",
             ),
+            ("get", "/api/review/audit", "review:audit"),
         ] {
             let op = &doc["paths"][path][method];
             assert_eq!(
@@ -463,9 +466,11 @@ mod tests {
             "not_found",
             "invalid_json",
             "unauthorized",
+            "mfa_required",
             "invalid_token",
             "insufficient_scope",
             "case_locked",
+            "account_locked",
         ] {
             assert!(codes.contains(code), "{code} missing from {codes}");
         }

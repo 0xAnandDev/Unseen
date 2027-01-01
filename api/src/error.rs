@@ -41,13 +41,15 @@ pub enum ErrorCode {
     UnsupportedMediaType,
     /// 413: the body is larger than the API accepts (32 KiB).
     PayloadTooLarge,
-    /// 401: wrong case number or recovery PIN (deliberately the same answer), or a wrong
-    /// reviewer key.
+    /// 401: wrong case number or recovery PIN, or wrong reviewer credentials (deliberately
+    /// ambiguous on unknown users).
     Unauthorized,
+    /// 401: the reviewer account has TOTP enabled and `totp_code` was not provided.
+    MfaRequired,
     /// 401: the session token (case or reviewer) is missing, malformed, expired or no longer valid
-    /// (for example after a PIN change). Sign in again.
+    /// (for example after a PIN change, suspension, role change, or credential reset). Sign in again.
     InvalidToken,
-    /// 403: the session token doesn't carry the scope this needs.
+    /// 403: the session token doesn't carry the scope or role this needs.
     InsufficientScope,
     /// 404: no such thing, or a wrong key (deliberately the same answer).
     NotFound,
@@ -59,6 +61,8 @@ pub enum ErrorCode {
     RateLimited,
     /// 429: too many wrong PINs for this case, so sign-in is paused; see `Retry-After`.
     CaseLocked,
+    /// 429: too many failed sign-in attempts for this reviewer account; see `Retry-After`.
+    AccountLocked,
     /// 500: something failed on the server. Nothing about it is sent.
     Internal,
     /// 503: a service this endpoint needs is missing or not answering.
@@ -73,9 +77,13 @@ pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
 
-    /// Wrong case number or PIN, or a wrong reviewer key (HTTP 401, `unauthorized`).
+    /// Wrong case number or PIN, or wrong reviewer credentials (HTTP 401, `unauthorized`).
     #[error("{0}")]
     Unauthorized(String),
+
+    /// Reviewer has TOTP enabled and didn't send a code yet (HTTP 401, `mfa_required`).
+    #[error("{0}")]
+    MfaRequired(String),
 
     /// No usable session token (HTTP 401, `invalid_token`, with `WWW-Authenticate`).
     #[error("{0}")]
@@ -89,6 +97,11 @@ pub enum ApiError {
     /// with `Retry-After`).
     #[error("too many wrong PINs for this case, try again in {}", wait_words(*retry_after_secs))]
     CaseLocked { retry_after_secs: u64 },
+
+    /// Too many failed sign-in attempts for a reviewer account (HTTP 429, `account_locked`,
+    /// with `Retry-After`).
+    #[error("too many failed sign-in attempts, try again in {}", wait_words(*retry_after_secs))]
+    AccountLocked { retry_after_secs: u64 },
 
     /// The thing asked for does not exist, or the key was wrong (HTTP 404).
     #[error("{0}")]
@@ -136,9 +149,13 @@ impl ApiError {
         match self {
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, ErrorCode::BadRequest),
             ApiError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized),
+            ApiError::MfaRequired(_) => (StatusCode::UNAUTHORIZED, ErrorCode::MfaRequired),
             ApiError::InvalidToken(_) => (StatusCode::UNAUTHORIZED, ErrorCode::InvalidToken),
             ApiError::InsufficientScope(_) => (StatusCode::FORBIDDEN, ErrorCode::InsufficientScope),
             ApiError::CaseLocked { .. } => (StatusCode::TOO_MANY_REQUESTS, ErrorCode::CaseLocked),
+            ApiError::AccountLocked { .. } => {
+                (StatusCode::TOO_MANY_REQUESTS, ErrorCode::AccountLocked)
+            }
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, ErrorCode::NotFound),
             ApiError::Unprocessable(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::Unprocessable)
@@ -192,7 +209,8 @@ impl IntoResponse for ApiError {
                     ),
                 );
             }
-            ApiError::CaseLocked { retry_after_secs } => {
+            ApiError::CaseLocked { retry_after_secs }
+            | ApiError::AccountLocked { retry_after_secs } => {
                 res.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from(*retry_after_secs));
             }
@@ -272,6 +290,7 @@ mod tests {
         let cases = [
             (ApiError::BadRequest("x".into()), 400, "bad_request"),
             (ApiError::Unauthorized("x".into()), 401, "unauthorized"),
+            (ApiError::MfaRequired("x".into()), 401, "mfa_required"),
             (ApiError::InvalidToken("x".into()), 401, "invalid_token"),
             (
                 ApiError::InsufficientScope("x".into()),
@@ -284,6 +303,13 @@ mod tests {
                 },
                 429,
                 "case_locked",
+            ),
+            (
+                ApiError::AccountLocked {
+                    retry_after_secs: 900,
+                },
+                429,
+                "account_locked",
             ),
             (ApiError::NotFound("x".into()), 404, "not_found"),
             (ApiError::Unprocessable("x".into()), 422, "unprocessable"),

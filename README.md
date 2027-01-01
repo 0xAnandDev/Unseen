@@ -236,10 +236,11 @@ The [live API docs](https://unseen-1bm.pages.dev/docs) are the best place to bro
 | `PUT` | `/api/cases/me/reports` | Replaces the case's list of takedown reports (up to 20), encrypted, whatever the case's status. Needs `case:write` |
 | `GET` | `/api/cases/me/reports` | The saved list, decrypted; empty if there is none. Needs `case:read` |
 | `DELETE` | `/api/cases/me/details` | Deletes the saved complaint and takedown reports for good, whatever the case's status; the case stays. Needs `case:write` |
-| `POST` | `/api/auth/reviewer-session` | Signs a reviewer in `{ "reviewer_id": "...", "reviewer_key": "..." }`, returns a 15-minute reviewer session |
+| `POST` | `/api/auth/reviewer-session` | Signs an individual reviewer in `{ "username", "password", "totp_code?" }`, returns a 15-minute reviewer session |
 | `GET` | `/api/review/cases` | Cases waiting for review, most urgent first; `?sort=`, `?status=`, `?limit=`, `?cursor=`. Needs `review:read` |
-| `GET` | `/api/review/cases/{case_number}` | One case with its hashes, attestation, complaint summary and decision. Needs `review:read` |
-| `POST` | `/api/review/cases/{case_number}/decision` | Approves (queues `hash.added` for every hash) or rejects (needs a `rejection_code` or a `reason`). Needs `review:write` |
+| `GET` | `/api/review/cases/{case_number}` | One case with its hashes, attestation, complaint summary and decision. Needs `review:read` (not `auditor`) |
+| `POST` | `/api/review/cases/{case_number}/decision` | Approves (first or final on dual-control cases) or rejects (needs a `rejection_code` or a `reason`). Needs `review:write` |
+| `GET` | `/api/review/audit` | Read-only paginated audit log metadata (no complaint text, hashes, or IP HMAC). Needs `review:audit` |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of all of the above. A copy is kept in [docs/openapi.json](docs/openapi.json) |
 
 The attestation (version `2027-01-v1`):
@@ -293,7 +294,12 @@ Every change to a case is written to an append-only `audit_logs` table in the sa
 <details>
 <summary><b>Review</b></summary>
 
-Reviewers sign in with `POST /api/auth/reviewer-session` and `{ "reviewer_id": "asha.r", "reviewer_key": "<REVIEWER_API_KEY>" }`, and get a 15-minute JWT: `aud = "unseen-reviewer"`, `sub` = the reviewer ID, `scope = ["review:read", "review:write"]`, signed with `JWT_REVIEWER_KEY`. It opens `/api/review/...` only. A case session is refused there, and a reviewer session is refused on `/api/cases/me/...`.
+Reviewers sign in with `POST /api/auth/reviewer-session` and `{ "username": "asha.r", "password": "...", "totp_code": "123456" }` (TOTP optional unless enabled on the account), and get a 15-minute JWT: `aud = "unseen-reviewer"`, `sub` = immutable `reviewers.id` UUID, `username`, `role`, `ver` (`token_version`), and role-specific `scope`, signed with `JWT_REVIEWER_KEY`. Every `/api/review/...` request verifies the reviewer is still `active` and `token_version == ver`, so suspension, password reset, role change, or TOTP change revokes live sessions immediately. The shared `REVIEWER_API_KEY` login path is retired; accounts are managed strictly via `unseen-api reviewer ...` (`create`, `list`, `suspend`, `activate`, `reset-password`, `enroll-totp`, `set-role`).
+
+- **Roles (RBAC):** `reviewer` (queue, inspect cases, reject, approve standard cases, record first approval on dual-control cases), `senior_reviewer` (all reviewer permissions + finalize second approvals + read `GET /api/review/audit`), and `auditor` (read-only `GET /api/review/audit` and minimal queue metadata — no complaint decryption, no hashes, no decisions).
+- **Two-person approval:** when `TWO_PERSON_APPROVAL_ACTIVE_THREAT=true` (the default), cases with `active_threat = true` — or cases where a reviewer sets `request_second_review: true` — stay in `pending_review` after the first approval (`first_approved_by_id`/`first_approved_at`) with zero `outbox_events` inserted until a **different** `senior_reviewer` finalizes approval.
+- **TOTP MFA (optional):** RFC 6238 (SHA-1, 6 digits, 30 s step, skew 1) encrypted at rest under context `unseen/reviewer-totp` with single-use replay protection (`totp_last_step`). Missing codes return `401 mfa_required` without burning a lockout attempt.
+- `GET /api/review/audit` returns paginated read-only audit metadata for `senior_reviewer` and `auditor` (no complaint text, hashes, or `ip_hmac`).
 
 - `GET /api/review/cases` lists the cases waiting, most urgent first, 25 at a time (`limit` up to 100, `next_cursor` for the next page). `status=approved` and `status=rejected` list decided ones. A row has the dates, the number of fingerprints, the attestation, whether there is a complaint, and `triage`: its band and the reasons for it.
 
@@ -307,9 +313,8 @@ Reviewers sign in with `POST /api/auth/reviewer-session` and `{ "reviewer_id": "
   Within a band the longest wait comes first; `sort=oldest` ignores the bands. The band is worked out when the first page is loaded and never stored. The cursor carries that moment and the band, so while someone pages through, no case is skipped or repeated, and cases sent for review since then appear after a refresh.
 - `GET /api/review/cases/{case_number}` adds the PDQ hashes and the decrypted parts of the complaint a decision needs: category, time, platforms and narrative. The person's place, their reason for a delay and what they wrote about the suspect are left out (`has_suspect_details` says whether there is anything). Every look is written to the audit log.
 - `POST /api/review/cases/{case_number}/decision` with `{ "decision": "approve" }` or `{ "decision": "reject", "rejection_code": "unclear", "reason": "..." }`. Codes: `possible_minor`, `not_authorized`, `not_intimate`, `unclear`, `misuse`, `other` (also used when none is sent, and then `reason` is required). The person sees what the code means on `/case` (`rejection_code` in `GET /api/cases/me`), and for `possible_minor` the services for images of someone under 18; `reason` is an internal note they never see. A possible minor can't be approved (`422`). A case is decided once: of two reviewers answering at the same time, the second gets `409`. Who, when and the reason are kept on the case (`reviewed_by`, `reviewed_at`, `rejection_code`, `review_reason`), and the audit log records who moved it and when. The reason is stored readable, so keep personal details out of it.
-- **Approving** saves one `hash.added` webhook per fingerprint in the same database transaction as the decision (see "Webhook pipeline" below). If Redis is down the approval still counts, and the webhooks go out when it is back. **Rejecting** tells no platform.
+- **Approving** saves one `hash.added` webhook per fingerprint in the same database transaction as the final decision (see "Webhook pipeline" below). On dual-control cases, webhooks are written only on the second distinct `senior_reviewer` approval. If Redis is down the approval still counts, and the webhooks go out when it is back. **Rejecting** tells no platform.
 - If the person withdraws an approved case, one `hash.removed` per fingerprint is saved the same way, so platforms unblock it. Reviewers can't open cases that were never sent for review or were withdrawn (`409`).
-- There is one key for all reviewers, so `reviewer_id` is whatever the person typed. The audit log shows what each session did, but can't prove who was behind it. Personal reviewer accounts would.
 
 </details>
 
@@ -449,9 +454,9 @@ All programs read environment variables (or a `.env` file). See [.env.example](.
 | `RETENTION_PURGE_ENABLED` | API | `true` = delete what the 30-day schedule says once a day, for good. Off otherwise |
 | `AUDIT_IP_KEY` | API | Key for the audit log's HMAC of visitors' IPs. Empty = no IP information recorded |
 | `JWT_CASE_KEY` | API | **Required.** 64 random hex characters (32 bytes) that sign case session tokens. The API refuses to start without a valid one. Changing it ends every open session |
-| `COMPLAINT_ENC_KEY` | API | **Required.** 64 random hex characters (32 bytes) that encrypt complaints and takedown reports in the database; must differ from `JWT_CASE_KEY`. The API refuses to start without a valid one. If it is lost or changed, whatever was saved before can't be read |
-| `REVIEWER_API_KEY` | API | **Required.** 64 random hex characters that reviewers sign in with. Whoever has it can approve and reject real cases |
-| `JWT_REVIEWER_KEY` | API | **Required.** 64 random hex characters that sign reviewer session tokens. Changing it ends every open reviewer session. The API refuses to start if any two of `JWT_CASE_KEY`, `COMPLAINT_ENC_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY` are the same |
+| `COMPLAINT_ENC_KEY` | API | **Required.** 64 random hex characters (32 bytes) that encrypt complaints, takedown reports, and reviewer TOTP secrets (each with its own AES-GCM context) in the database; must differ from `JWT_CASE_KEY` and `JWT_REVIEWER_KEY`. The API refuses to start without a valid one. If it is lost or changed, whatever was saved before can't be read |
+| `JWT_REVIEWER_KEY` | API | **Required.** 64 random hex characters that sign reviewer session tokens. Changing it ends every open reviewer session. The API refuses to start if any two of `JWT_CASE_KEY`, `COMPLAINT_ENC_KEY` and `JWT_REVIEWER_KEY` are the same |
+| `TWO_PERSON_APPROVAL_ACTIVE_THREAT` | API | `true` by default: require two distinct reviewers (second must be `senior_reviewer`) to approve cases marked `active_threat = true` |
 | `PLATFORM_URL` | API | Mock platform address, for the website's upload check |
 | `UNSEEN_API_URL`, `INTERNAL_TOKEN` | mock platform (+ API for the token) | Lets the platform reload its blocklist from the API after a restart |
 
