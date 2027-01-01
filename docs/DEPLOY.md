@@ -81,22 +81,20 @@ PORT=8080
 TRUST_PROXY=true
 CASE_TTL_HOURS=24
 RETENTION_PURGE_ENABLED=false
+TWO_PERSON_APPROVAL_ACTIVE_THREAT=true
 ALLOWED_ORIGINS=https://unseen.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
 AUDIT_IP_KEY=<a third secret, made like the two in step 0>
 JWT_CASE_KEY=<a fourth secret, made the same way; required, the API won't start without it>
 COMPLAINT_ENC_KEY=<a fifth secret, made the same way; required, the API won't start without it>
-REVIEWER_API_KEY=<a sixth secret, made the same way; required, reviewers sign in with it>
-JWT_REVIEWER_KEY=<a seventh secret, made the same way; required, the API won't start without it>
+JWT_REVIEWER_KEY=<a sixth secret, made the same way; required, the API won't start without it>
 ```
 `ALLOWED_ORIGINS` is a placeholder until step 3 gives you the real Pages address.
 
-> **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints and takedown trackers in the database. If it is lost or changed, those saved before can't be read again, and a database backup doesn't help without it.
+> **Keep `COMPLAINT_ENC_KEY` in your password manager.** It encrypts victims' complaints, takedown trackers, and reviewer TOTP secrets in the database. If it is lost or changed, those saved before can't be read again, and a database backup doesn't help without it.
 >
-> **Updating a running deployment:** add `COMPLAINT_ENC_KEY`, `REVIEWER_API_KEY` and `JWT_REVIEWER_KEY` to the `api` service *before* deploying the version that needs them, or that version won't start. `JWT_CASE_KEY` and these three must be four different values.
->
-> **`REVIEWER_API_KEY` approves real cases.** Give it only to reviewers, through a password manager. When someone leaves, change it, and change `JWT_REVIEWER_KEY` too to end sessions that are still open.
+> **Updating a running deployment:** `REVIEWER_API_KEY` is retired. Bootstrap your first `senior_reviewer` via Railway SSH (step 7 below) before removing `REVIEWER_API_KEY` from the `api` service. `JWT_CASE_KEY`, `COMPLAINT_ENC_KEY` and `JWT_REVIEWER_KEY` must be three different values.
 >
 > **Where approvals go:** the `worker` sends every webhook to its one `PLATFORM_WEBHOOK_URL`. With the values below that is the mock platform, so approving a real case blocks it there and nowhere else.
 
@@ -215,6 +213,24 @@ Deploying this version deletes nothing. The first time, do this in order, with t
 To stop it, set the variable to `false`.
 
 The job only cleans PostgreSQL. A webhook that failed for good stays in the Redis list `unseen:dead` with its fingerprint until someone deletes it.
+
+## 7. Reviewer accounts (replacing `REVIEWER_API_KEY`)
+
+The shared `REVIEWER_API_KEY` login path is retired. Every reviewer signs in with an individual username, password, and optional TOTP MFA code. Accounts are created strictly via CLI — there is no public signup route.
+
+After deploying this version (migration `0011` creates `reviewers`), bootstrap your first `senior_reviewer` via Railway SSH (it reads the password from stdin or `UNSEEN_REVIEWER_PASSWORD`, never as a CLI flag):
+
+```powershell
+railway ssh -s api -- sh -c "unseen-api reviewer create --username asha.r --display-name 'Asha Rao' --role senior_reviewer"
+```
+
+Optionally enable RFC 6238 TOTP MFA (prints the base32 secret and `otpauth://` URI once; encrypted at rest with `COMPLAINT_ENC_KEY` under context `unseen/reviewer-totp`):
+
+```powershell
+railway ssh -s api -- unseen-api reviewer enroll-totp --username asha.r
+```
+
+Other account commands: `list`, `suspend`, `activate`, `reset-password`, and `set-role`. Suspending an account, resetting its password, changing its role, or enrolling TOTP immediately bumps `token_version` and revokes all live sessions. Once you have signed in to `/review` with your new account, delete `REVIEWER_API_KEY` from Railway's `api` variables.
 
 ## When something is wrong
 
