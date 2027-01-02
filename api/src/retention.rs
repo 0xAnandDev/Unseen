@@ -147,7 +147,12 @@ async fn due(
                            AND (c.status = 'submitted' OR r.updated_at < $1)) AS reports,
                    (SELECT count(*) FROM hashes h WHERE h.case_id = c.id) AS hashes,
                    EXISTS (SELECT 1 FROM outbox_events o WHERE o.case_id = c.id
-                           AND o.dispatched_at IS NOT NULL) AS webhooks
+                           AND o.dispatched_at IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM partner_deliveries d WHERE d.case_id = c.id
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM outbox_events o2
+                                  WHERE o2.event_id = d.event_id AND o2.dispatched_at IS NULL
+                              )) AS webhooks
             FROM cases c
             WHERE ($2::uuid IS NULL OR c.id = $2)
               AND ((c.status = 'submitted' AND c.kind = 'intake' AND c.created_at < $1)
@@ -208,6 +213,7 @@ pub async fn purge(pool: &PgPool, now: DateTime<Utc>) -> Result<Report, sqlx::Er
         } else {
             for sql in [
                 "DELETE FROM hashes WHERE case_id = $1",
+                "DELETE FROM partner_deliveries d WHERE d.case_id = $1 AND NOT EXISTS (SELECT 1 FROM outbox_events o WHERE o.event_id = d.event_id AND o.dispatched_at IS NULL)",
                 "DELETE FROM outbox_events WHERE case_id = $1 AND dispatched_at IS NOT NULL",
             ] {
                 sqlx::query(sql).bind(id).execute(&mut *tx).await?;

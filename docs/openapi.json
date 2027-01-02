@@ -548,7 +548,7 @@
         "tags": [
           "cases"
         ],
-        "summary": "The signed-in case's current status.",
+        "summary": "The signed-in case's current status and per-partner delivery states.",
         "operationId": "case_status",
         "responses": {
           "200": {
@@ -556,7 +556,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CaseView"
+                  "$ref": "#/components/schemas/CaseStatusView"
                 }
               }
             }
@@ -1798,6 +1798,148 @@
         }
       }
     },
+    "/api/review/partners": {
+      "get": {
+        "tags": [
+          "review"
+        ],
+        "summary": "Read-only partner health & circuit-breaker view for `senior_reviewer` and `auditor`.\nNever exposes signing secrets or webhook URLs.",
+        "operationId": "review_list_partners",
+        "responses": {
+          "200": {
+            "description": "Registered partners and delivery health",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PartnerHealthView"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid reviewer session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session lacks `review:audit`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "security": [
+          {
+            "reviewer_session": [
+              "review:audit"
+            ]
+          }
+        ],
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
+    "/api/partners/{slug}/callbacks": {
+      "post": {
+        "tags": [
+          "partners"
+        ],
+        "summary": "Receive a signed delivery/outcome callback from a partner platform.",
+        "operationId": "partner_callback",
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "description": "Partner slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PartnerCallbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Callback accepted (or duplicate / older outcome ignored)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PartnerCallbackAck"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad slug, missing idempotency-key, or invalid JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or expired HMAC signature",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown partner or event_id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        },
+        "x-rate-limit-tier": {
+          "burst": 10,
+          "name": "standard",
+          "replenish_every_ms": 500
+        }
+      }
+    },
     "/api/openapi.json": {
       "get": {
         "tags": [
@@ -1988,6 +2130,15 @@
           }
         }
       },
+      "CallbackStatus": {
+        "type": "string",
+        "enum": [
+          "acknowledged",
+          "matched",
+          "removed",
+          "no_match"
+        ]
+      },
       "CaseCredentials": {
         "type": "object",
         "required": [
@@ -2129,6 +2280,25 @@
           "rejected",
           "withdrawn",
           "expired"
+        ]
+      },
+      "CaseStatusView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CaseView"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "partners": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/PartnerCaseStatus"
+                },
+                "description": "Truthful per-partner delivery and outcome states (no internal URLs or stack traces)."
+              }
+            }
+          }
         ]
       },
       "CaseView": {
@@ -2876,6 +3046,173 @@
             "description": "1 to 10 hashes, 64 hex characters each. Duplicates are stored once.",
             "maxItems": 10,
             "minItems": 1
+          }
+        }
+      },
+      "PartnerCallbackAck": {
+        "type": "object",
+        "required": [
+          "status",
+          "outcome"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          }
+        }
+      },
+      "PartnerCallbackRequest": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "status",
+          "occurred_at"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Original `event_id` from the webhook Unseen sent."
+          },
+          "status": {
+            "$ref": "#/components/schemas/CallbackStatus",
+            "description": "Outcome reported by the partner. Monotonic: `removed` cannot be downgraded."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the partner recorded this outcome."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PartnerCaseStatus": {
+        "type": "object",
+        "description": "Public-safe per-partner status for `/api/cases/me/status` (no URLs, secrets, or stack traces).",
+        "required": [
+          "partner_name",
+          "state",
+          "updated_at"
+        ],
+        "properties": {
+          "partner_name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "One of: `queued`, `sent`, `acknowledged`, `matched`, `removed`, `failed`."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "PartnerHealthView": {
+        "type": "object",
+        "required": [
+          "id",
+          "slug",
+          "display_name",
+          "is_sandbox",
+          "enabled",
+          "protocol_version",
+          "supported_algorithms",
+          "circuit_state",
+          "consecutive_failures",
+          "pending_count",
+          "dispatched_count",
+          "acknowledged_count",
+          "failed_count",
+          "dead_lettered_count",
+          "removed_outcomes",
+          "matched_outcomes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "is_sandbox": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "protocol_version": {
+            "type": "string"
+          },
+          "supported_algorithms": {},
+          "circuit_state": {
+            "type": "string"
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "circuit_opened_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_failure_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "dispatched_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "acknowledged_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "dead_lettered_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "removed_outcomes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "matched_outcomes": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -3735,6 +4072,10 @@
     {
       "name": "review",
       "description": "For reviewers: the queue of real reports, and approving or rejecting them"
+    },
+    {
+      "name": "partners",
+      "description": "Federated partner platforms: signed delivery and outcome callbacks"
     },
     {
       "name": "service",

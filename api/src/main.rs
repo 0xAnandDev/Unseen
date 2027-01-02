@@ -6,14 +6,15 @@ use sqlx::postgres::PgPoolOptions;
 use tracing_subscriber::EnvFilter;
 use unseen_api::{
     AppState, AuthSettings, CaseSettings, DemoLinks, WebSettings, app, crypto::ComplaintKey,
-    expire_cases_before, outbox, retention, reviewer,
+    expire_cases_before, outbox, partners, retention, reviewer,
 };
-use unseen_common::queue::Queue;
+use unseen_common::{queue::Queue, ssrf::SsrfPolicy};
 
 enum Cli {
     Serve,
     Purge(retention::Command),
     Reviewer(reviewer::ReviewerCommand),
+    Partner(partners::PartnerCommand),
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
@@ -21,10 +22,18 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
         return reviewer::ReviewerCommand::parse(&rest).map(Cli::Reviewer);
     }
+    if args.first().map(String::as_str) == Some("partner") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        return partners::PartnerCommand::parse(&rest).map(Cli::Partner);
+    }
     match retention::Command::parse(args) {
         Ok(retention::Command::Serve) => Ok(Cli::Serve),
         Ok(cmd) => Ok(Cli::Purge(cmd)),
-        Err(usage) => Err(format!("{usage}\n\n{}", reviewer::CLI_USAGE)),
+        Err(usage) => Err(format!(
+            "{usage}\n\n{}\n\n{}",
+            reviewer::CLI_USAGE,
+            partners::CLI_USAGE
+        )),
     }
 }
 
@@ -52,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Cli::Purge(cmd) => return purge(&database_url, cmd).await,
         Cli::Reviewer(cmd) => return manage_reviewer(&database_url, cmd).await,
+        Cli::Partner(cmd) => return manage_partner(&database_url, cmd).await,
         Cli::Serve => {}
     }
     let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL must be set (see .env.example)");
@@ -73,6 +83,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Create or update the tables from the files in ./migrations.
     sqlx::migrate!("./migrations").run(&pool).await?;
+
+    // Zero-break bootstrap for existing single-platform Railway / Compose setups.
+    let ssrf_policy = SsrfPolicy::from_env();
+    if let Err(e) = partners::bootstrap_default_partner(&pool, &complaint_key, &ssrf_policy).await {
+        tracing::warn!(error = %e, "could not bootstrap default mock-platform partner");
+    }
 
     // The Redis job queue the worker reads from.
     let queue = Queue::connect(&redis_url, &prefix).await?;
@@ -136,6 +152,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     Ok(())
+}
+
+/// `unseen-api partner ...`: manage federation partners via CLI only.
+async fn manage_partner(
+    database_url: &str,
+    command: partners::PartnerCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let complaint_key = match &command {
+        partners::PartnerCommand::Create { .. } | partners::PartnerCommand::RotateSecret { .. } => {
+            Some(ComplaintKey::from_env()?)
+        }
+        _ => None,
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(database_url)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let ssrf_policy = SsrfPolicy::from_env();
+    partners::run_cli(&pool, command, complaint_key.as_ref(), &ssrf_policy).await
 }
 
 /// `unseen-api purge`: run the 30-day deletion once and say what it did. Needs only the

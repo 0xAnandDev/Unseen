@@ -136,6 +136,8 @@ pub enum QueueError {
 
 #[derive(Debug, Clone)]
 pub struct QueueKeys {
+    /// Root prefix shared across partners for delivery logs and `event_version` tracking.
+    pub root_prefix: String,
     pub prefix: String,
     pub pending: String,
     pub processing: String,
@@ -146,7 +148,12 @@ pub struct QueueKeys {
 
 impl QueueKeys {
     pub fn new(prefix: &str) -> Self {
+        Self::with_root(prefix, prefix)
+    }
+
+    pub fn with_root(root_prefix: &str, prefix: &str) -> Self {
         QueueKeys {
+            root_prefix: root_prefix.to_string(),
             prefix: prefix.to_string(),
             pending: format!("{prefix}:jobs"),
             processing: format!("{prefix}:processing"),
@@ -158,12 +165,12 @@ impl QueueKeys {
 
     /// Where one case's delivery history is kept.
     pub fn log(&self, case_id: Uuid) -> String {
-        format!("{}:log:{case_id}", self.prefix)
+        format!("{}:log:{case_id}", self.root_prefix)
     }
 
     /// Where the newest version queued for one case is kept.
     pub fn version(&self, case_id: Uuid) -> String {
-        format!("{}:version:{case_id}", self.prefix)
+        format!("{}:version:{case_id}", self.root_prefix)
     }
 }
 
@@ -194,6 +201,19 @@ impl Queue {
 
     pub fn keys(&self) -> &QueueKeys {
         &self.keys
+    }
+
+    /// A queue handle isolated to one partner (`<root>:partner:<partner_id>`), sharing the
+    /// same Redis connection, delivery logs, and case `event_version` keys.
+    pub fn for_partner(&self, partner_id: Uuid) -> Self {
+        let root = &self.keys.root_prefix;
+        Queue {
+            conn: self.conn.clone(),
+            keys: Arc::new(QueueKeys::with_root(
+                root,
+                &format!("{root}:partner:{partner_id}"),
+            )),
+        }
     }
 
     pub async fn ping(&self) -> Result<(), QueueError> {

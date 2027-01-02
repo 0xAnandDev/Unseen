@@ -315,14 +315,23 @@ pub async fn my_case(
 
 // ---------- GET /api/cases/me/status ----------
 
-/// The signed-in case's current status.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CaseStatusView {
+    #[serde(flatten)]
+    pub view: CaseView,
+    /// Truthful per-partner delivery and outcome states (no internal URLs or stack traces).
+    #[serde(default)]
+    pub partners: Vec<crate::partners::PartnerCaseStatus>,
+}
+
+/// The signed-in case's current status and per-partner delivery states.
 #[utoipa::path(
     get,
     path = "/api/cases/me/status",
     tag = "cases",
     security(("case_session" = ["case:read"])),
     responses(
-        (status = 200, description = "The case", body = CaseView),
+        (status = 200, description = "The case", body = CaseStatusView),
         (status = 401, description = "No valid case session (`code`: `invalid_token`)", body = ErrorBody),
         (status = 403, description = "The session lacks `case:read` (`insufficient_scope`)", body = ErrorBody),
     )
@@ -330,9 +339,11 @@ pub async fn my_case(
 pub async fn case_status(
     State(state): State<AppState>,
     session: CaseSession,
-) -> Result<Json<CaseView>, ApiError> {
+) -> Result<Json<CaseStatusView>, ApiError> {
     session.require(SCOPE_READ)?;
-    Ok(Json(load_view(&state, session.case_id).await?))
+    let view = load_view(&state, session.case_id).await?;
+    let partners = crate::partners::case_partner_statuses(&state.pool, session.case_id).await?;
+    Ok(Json(CaseStatusView { view, partners }))
 }
 
 // ---------- POST /api/cases/me/submit ----------

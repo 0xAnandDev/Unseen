@@ -30,8 +30,8 @@ use uuid::Uuid;
 use crate::error::{ErrorBody, ErrorCode};
 use crate::limits::Tier;
 use crate::{
-    MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, reports, retention, review, reviewer,
-    routes,
+    MAX_BODY_BYTES, auth, cases, complaint, dossier, intake, partners, reports, retention, review,
+    reviewer, routes,
 };
 
 #[derive(OpenApi)]
@@ -77,6 +77,8 @@ Demo only: not connected to real platforms.",
         review::get_case,
         review::decide,
         review::list_audit,
+        partners::review_list_partners,
+        partners::partner_callback,
         openapi_json,
     ),
     components(schemas(ErrorBody, ErrorCode, cases::CaseStatus)),
@@ -84,6 +86,7 @@ Demo only: not connected to real platforms.",
         (name = "sandbox", description = "The public demo: approved at once, only sent to sandbox platforms, expires after a day"),
         (name = "cases", description = "Real reports: wait for review before any platform hears of them. Sign in with the case number and recovery PIN to get a case session"),
         (name = "review", description = "For reviewers: the queue of real reports, and approving or rejecting them"),
+        (name = "partners", description = "Federated partner platforms: signed delivery and outcome callbacks"),
         (name = "service", description = "Health and this document"),
     ),
     modifiers(&Conventions),
@@ -339,6 +342,8 @@ mod tests {
             ("get", "/api/review/cases/{case_number}"),
             ("post", "/api/review/cases/{case_number}/decision"),
             ("get", "/api/review/audit"),
+            ("get", "/api/review/partners"),
+            ("post", "/api/partners/{slug}/callbacks"),
             ("get", "/api/openapi.json"),
         ];
         let paths = doc["paths"].as_object().unwrap();
@@ -422,6 +427,7 @@ mod tests {
                 "review:write",
             ),
             ("get", "/api/review/audit", "review:audit"),
+            ("get", "/api/review/partners", "review:audit"),
         ] {
             let op = &doc["paths"][path][method];
             assert_eq!(

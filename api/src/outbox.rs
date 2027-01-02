@@ -76,6 +76,14 @@ pub async fn record(
 
 /// Move up to `limit` events to Redis. Returns how many went.
 ///
+/// When partners exist in `partners`, each event fans out into one `partner_deliveries` row
+/// per eligible enabled partner (sandbox cases -> sandbox partners; approved intake cases ->
+/// non-sandbox partners) and pushes a job referencing `(partner_id, delivery_id)` into that
+/// partner's isolated Redis queue (`<prefix>:partner:<partner_id>:jobs`).
+///
+/// When `partners` is completely empty (legacy single-platform mode / existing outbox tests),
+/// jobs go onto the root queue unchanged.
+///
 /// If Redis doesn't take them, they stay for the next try, with the error noted on them.
 pub async fn dispatch_batch(
     pool: &PgPool,
@@ -85,9 +93,11 @@ pub async fn dispatch_batch(
     let mut tx = pool.begin().await?;
     // An event another replica is sending right now is locked, but still counts as an earlier
     // one, so a removal can't overtake the addition it undoes.
-    let claimed: Vec<(i64, Value)> = sqlx::query_as(
+    let claimed: Vec<(i64, Uuid, String, Value)> = sqlx::query_as(
         r#"
-        SELECT o.id, o.payload FROM outbox_events o
+        SELECT o.id, o.case_id, c.kind::text, o.payload
+        FROM outbox_events o
+        JOIN cases c ON c.id = o.case_id
         WHERE o.dispatched_at IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM outbox_events earlier
@@ -106,16 +116,60 @@ pub async fn dispatch_batch(
         return Ok(0);
     }
 
+    let partner_rows: Vec<(Uuid, bool, bool)> =
+        sqlx::query_as("SELECT id, is_sandbox, enabled FROM partners ORDER BY created_at, id")
+            .fetch_all(&mut *tx)
+            .await?;
+    let use_federation = !partner_rows.is_empty();
+
     let mut ids = Vec::with_capacity(claimed.len());
-    let mut jobs = Vec::with_capacity(claimed.len());
-    for (id, payload) in claimed {
+    let mut legacy_jobs = Vec::new();
+    let mut per_partner: std::collections::BTreeMap<Uuid, Vec<Job>> =
+        std::collections::BTreeMap::new();
+
+    for (id, case_id, kind, payload) in claimed {
         match serde_json::from_value::<WebhookPayload>(payload) {
             Ok(payload) => {
                 ids.push(id);
-                jobs.push(Job {
-                    payload,
-                    attempt: 0,
-                });
+                if use_federation {
+                    let want_sandbox = kind == "sandbox";
+                    for (partner_id, is_sandbox, enabled) in &partner_rows {
+                        if !*enabled || *is_sandbox != want_sandbox {
+                            continue;
+                        }
+                        let delivery_id: Uuid = sqlx::query_scalar(
+                            r#"
+                            INSERT INTO partner_deliveries
+                                (id, case_id, partner_id, event_id, event_type, event_version, state)
+                            VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+                            ON CONFLICT (partner_id, event_id)
+                            DO UPDATE SET updated_at = partner_deliveries.updated_at
+                            RETURNING id
+                            "#,
+                        )
+                        .bind(Uuid::new_v4())
+                        .bind(case_id)
+                        .bind(*partner_id)
+                        .bind(payload.id)
+                        .bind(payload.event.as_str())
+                        .bind(payload.event_version)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        per_partner.entry(*partner_id).or_default().push(Job {
+                            payload: payload.clone(),
+                            attempt: 0,
+                            partner_id: Some(*partner_id),
+                            delivery_id: Some(delivery_id),
+                        });
+                    }
+                } else {
+                    legacy_jobs.push(Job {
+                        payload,
+                        attempt: 0,
+                        partner_id: None,
+                        delivery_id: None,
+                    });
+                }
             }
             // Only possible if someone edited the row. It mustn't hold up the other cases.
             Err(e) => {
@@ -125,24 +179,41 @@ pub async fn dispatch_batch(
         }
     }
 
-    let pushed = tokio::time::timeout(REDIS_TIMEOUT, queue.push_all(&jobs))
-        .await
-        .unwrap_or(Err(QueueError::TimedOut(REDIS_TIMEOUT)));
-    if let Err(e) = pushed {
-        note_failure(&mut tx, &ids, &e.to_string()).await?;
-        tx.commit().await?;
-        return Err(e.into());
+    if use_federation {
+        for (partner_id, jobs) in per_partner {
+            let target = queue.for_partner(partner_id);
+            let pushed = tokio::time::timeout(REDIS_TIMEOUT, target.push_all(&jobs))
+                .await
+                .unwrap_or(Err(QueueError::TimedOut(REDIS_TIMEOUT)));
+            if let Err(e) = pushed {
+                note_failure(&mut tx, &ids, &e.to_string()).await?;
+                tx.commit().await?;
+                return Err(e.into());
+            }
+        }
+    } else if !legacy_jobs.is_empty() {
+        let pushed = tokio::time::timeout(REDIS_TIMEOUT, queue.push_all(&legacy_jobs))
+            .await
+            .unwrap_or(Err(QueueError::TimedOut(REDIS_TIMEOUT)));
+        if let Err(e) = pushed {
+            note_failure(&mut tx, &ids, &e.to_string()).await?;
+            tx.commit().await?;
+            return Err(e.into());
+        }
     }
-    sqlx::query(
-        r#"
-        UPDATE outbox_events
-        SET dispatched_at = now(), attempts = attempts + 1, last_error = NULL
-        WHERE id = ANY($1)
-        "#,
-    )
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await?;
+
+    if !ids.is_empty() {
+        sqlx::query(
+            r#"
+            UPDATE outbox_events
+            SET dispatched_at = now(), attempts = attempts + 1, last_error = NULL
+            WHERE id = ANY($1)
+            "#,
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(ids.len())
 }

@@ -547,6 +547,8 @@ async fn a_retried_hash_added_is_dropped_after_the_withdrawal() {
     let late = Job {
         payload: added,
         attempt: 0,
+        partner_id: None,
+        delivery_id: None,
     };
     state.queue.push_all(&[late]).await.unwrap();
     work(&worker).await;
