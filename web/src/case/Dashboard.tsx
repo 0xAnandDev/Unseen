@@ -3,17 +3,20 @@ import {
   ApiError,
   deleteMyDetails,
   getMyCase,
+  getMyCaseStatus,
   rotateMyPin,
   submitMyCase,
   withdrawMyCase,
   type CaseDetails,
   type CaseView,
+  type PartnerCaseStatus,
 } from "../lib/api";
 import { panelId, tabId, Tabs, type TabDef } from "../components/Tabs";
 import { canSubmit, canWithdraw, describeStatus, formatCountdown, rejectionText } from "../lib/caseInfo";
 import { errorText, useCaseSession, useSecondsLeft, type Session } from "./CaseSession";
 import { ComplaintSection } from "./ComplaintSection";
 import { DossierPanel } from "./DossierPanel";
+import { PartnerStatus } from "./PartnerStatus";
 import { Under18Referral } from "./SafetyQuestions";
 import { TakedownTab } from "./TakedownTab";
 import { useComplaint } from "./useComplaint";
@@ -39,6 +42,7 @@ function Time({ at }: { at: string }) {
 export function Dashboard({ session }: { session: Session }) {
   const { withToken, start, signOut, oneTimePin, setOneTimePin, complaintDraft, setComplaintDraft, setNoticeDraft } = useCaseSession();
   const [details, setDetails] = useState<CaseDetails | null>(null);
+  const [partners, setPartners] = useState<PartnerCaseStatus[]>([]);
   const [busy, setBusy] = useState<Busy>("refresh");
   const [confirming, setConfirming] = useState<Confirming>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -51,7 +55,14 @@ export function Dashboard({ session }: { session: Session }) {
   const unsaved = complaintDraft?.dirty === true;
   const secondsLeft = useSecondsLeft(session.expiresAt);
 
-  const load = useCallback(async () => setDetails(await withToken(getMyCase)), [withToken]);
+  const load = useCallback(async () => {
+    const [d, st] = await Promise.all([
+      withToken(getMyCase),
+      withToken(getMyCaseStatus).catch(() => null),
+    ]);
+    setDetails(d);
+    if (st && Array.isArray(st.partners)) setPartners(st.partners);
+  }, [withToken]);
 
   async function run(kind: Exclude<Busy, null>, action: () => Promise<string | null>) {
     setBusy(kind);
@@ -222,6 +233,7 @@ export function Dashboard({ session }: { session: Session }) {
             Saved details were last deleted on <Time at={details.details_deleted_at} />.
           </p>
         )}
+        <PartnerStatus partners={partners} />
         {message}
       </div>
 

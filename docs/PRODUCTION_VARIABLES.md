@@ -25,6 +25,8 @@ TRUST_PROXY=true
 CASE_TTL_HOURS=24
 RETENTION_PURGE_ENABLED=false
 TWO_PERSON_APPROVAL_ACTIVE_THREAT=true
+ALLOWED_INTERNAL_PARTNER_HOSTS=mock-platform.railway.internal
+ALLOW_INSECURE_PARTNER_URLS=false
 ALLOWED_ORIGINS=https://<your-project>.pages.dev
 PLATFORM_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000
 INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
@@ -40,9 +42,16 @@ JWT_REVIEWER_KEY=<a sixth 64 random hex characters>
 
 ```
 REDIS_URL=${{Redis.REDIS_URL}}
+API_INTERNAL_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8080
+INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
+ALLOWED_INTERNAL_PARTNER_HOSTS=mock-platform.railway.internal
+ALLOW_INSECURE_PARTNER_URLS=false
+WORKER_CIRCUIT_THRESHOLD=5
+WORKER_CIRCUIT_COOLDOWN_SECS=60
 WEBHOOK_SECRET=${{shared.WEBHOOK_SECRET}}
 PLATFORM_WEBHOOK_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000/webhooks/unseen
 ```
+Set `API_INTERNAL_URL` + `INTERNAL_TOKEN` to run the worker in multi-partner federation mode (isolated per-partner Redis queues, secrets fetched over the internal API instead of Redis, per-partner circuit breakers, SSRF validation). Leave `WEBHOOK_SECRET` + `PLATFORM_WEBHOOK_URL` on `api` only for the one-time zero-break bootstrap of the default `mock-platform` sandbox partner when `partners` is empty.
 
 ## Railway service "mock-platform" (start command: mock-platform, no public domain)
 

@@ -8,3 +8,4 @@ pub mod hash;
 pub mod job;
 pub mod queue;
 pub mod signing;
+pub mod ssrf;

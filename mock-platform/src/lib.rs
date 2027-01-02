@@ -26,7 +26,7 @@ use serde_json::json;
 use unseen_common::{
     hash::{DEFAULT_MAX_DISTANCE, hamming_distance, normalize_hash},
     job::{Event, WebhookPayload},
-    signing::{IDEMPOTENCY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, verify},
+    signing::{IDEMPOTENCY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, sign, verify},
 };
 use uuid::Uuid;
 
@@ -242,7 +242,53 @@ async fn receive_webhook(State(state): State<Shared>, headers: HeaderMap, body: 
         }
     }
     store.stats.accepted += 1;
-    (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
+    let ack_body = json!({
+        "status": "ok",
+        "event_id": payload.id,
+        "acknowledged_at": Utc::now(),
+    });
+    let ack_bytes = serde_json::to_vec(&ack_body).expect("ack JSON serializes");
+    let ts = Utc::now().timestamp();
+    let sig = sign(&config.secret, ts, &ack_bytes);
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "application/json".to_string()),
+            (SIGNATURE_HEADER, sig),
+            (TIMESTAMP_HEADER, ts.to_string()),
+            (IDEMPOTENCY_HEADER, key.to_string()),
+        ],
+        ack_bytes,
+    )
+        .into_response()
+}
+
+/// Send a signed outcome callback (`acknowledged` | `matched` | `removed` | `no_match`) back
+/// to the Unseen API's `POST /api/partners/{slug}/callbacks` endpoint.
+pub async fn send_callback(
+    client: &reqwest::Client,
+    callback_url: &str,
+    secret: &[u8],
+    event_id: Uuid,
+    status: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let body = serde_json::to_vec(&json!({
+        "event_id": event_id,
+        "status": status,
+        "occurred_at": Utc::now(),
+    }))
+    .expect("callback JSON serializes");
+    let ts = Utc::now().timestamp();
+    let sig = sign(secret, ts, &body);
+    client
+        .post(callback_url)
+        .header("content-type", "application/json")
+        .header(SIGNATURE_HEADER, sig)
+        .header(TIMESTAMP_HEADER, ts.to_string())
+        .header(IDEMPOTENCY_HEADER, Uuid::new_v4().to_string())
+        .body(body)
+        .send()
+        .await
 }
 
 #[derive(Deserialize)]

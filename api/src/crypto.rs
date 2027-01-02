@@ -25,6 +25,8 @@ pub enum Purpose {
     Reports,
     /// `reviewers.totp_secret_enc`
     ReviewerTotp,
+    /// `partners.signing_secret_enc`
+    PartnerSecret,
 }
 
 impl Purpose {
@@ -34,6 +36,7 @@ impl Purpose {
             Purpose::Complaint => b"unseen/case-complaint",
             Purpose::Reports => b"unseen/case-reports",
             Purpose::ReviewerTotp => b"unseen/reviewer-totp",
+            Purpose::PartnerSecret => b"unseen/partner-secret",
         }
     }
 }
@@ -274,10 +277,15 @@ mod tests {
     }
 
     #[test]
-    fn complaints_reports_and_totp_cannot_stand_in_for_each_other() {
+    fn complaints_reports_totp_and_partner_secrets_cannot_stand_in_for_each_other() {
         let key = ComplaintKey::generate();
         let id = Uuid::new_v4();
-        let purposes = [Purpose::Complaint, Purpose::Reports, Purpose::ReviewerTotp];
+        let purposes = [
+            Purpose::Complaint,
+            Purpose::Reports,
+            Purpose::ReviewerTotp,
+            Purpose::PartnerSecret,
+        ];
         for from in purposes {
             let sealed = key.seal(from, id, b"private").unwrap();
             assert_eq!(key.open(from, id, &sealed).unwrap(), b"private");

@@ -241,6 +241,8 @@ The [live API docs](https://unseen-1bm.pages.dev/docs) are the best place to bro
 | `GET` | `/api/review/cases/{case_number}` | One case with its hashes, attestation, complaint summary and decision. Needs `review:read` (not `auditor`) |
 | `POST` | `/api/review/cases/{case_number}/decision` | Approves (first or final on dual-control cases) or rejects (needs a `rejection_code` or a `reason`). Needs `review:write` |
 | `GET` | `/api/review/audit` | Read-only paginated audit log metadata (no complaint text, hashes, or IP HMAC). Needs `review:audit` |
+| `GET` | `/api/review/partners` | Read-only partner health, circuit-breaker state, and delivery counts (no secrets or URLs). Needs `review:audit` |
+| `POST` | `/api/partners/{slug}/callbacks` | Signed partner outcome callback (`acknowledged`, `matched`, `removed`, `no_match`). HMAC-SHA256 + timestamp + idempotency key; monotonic outcomes |
 | `GET` | `/api/openapi.json` | The OpenAPI 3.1 description of all of the above. A copy is kept in [docs/openapi.json](docs/openapi.json) |
 
 The attestation (version `2027-01-v1`):
@@ -470,7 +472,8 @@ The live demo ([API health](https://unseen-production-ce50eac7.up.railway.app/he
 
 - If the worker is killed mid-request, the job stays in `<prefix>:processing` until its visibility lease expires (default 30 s), after which a startup or periodic reaper re-queues it. Redelivery reuses the same `event_id` idempotency key, so platforms must deduplicate webhooks (as `mock-platform` does).
 - An approved case's rows in `outbox_events` are kept, fingerprints included, as long as the case is. Those of withdrawn and rejected cases go with the 30-day deletion.
-- The worker sends webhooks to one platform (`PLATFORM_WEBHOOK_URL`).
+- **Multi-partner federation:** each partner lives in PostgreSQL (`partners`) with its signing secret encrypted under `Purpose::PartnerSecret` (`unseen/partner-secret`), never stored in Redis. Outbox events fan out into `partner_deliveries` and isolated per-partner Redis queues (`<prefix>:partner:<id>:*`), routed strictly by `is_sandbox`. The worker fetches secrets over `INTERNAL_TOKEN`-authenticated internal endpoints, enforces outbound SSRF validation (HTTPS, DNS IP pinning, no redirects, private/metadata ranges blocked unless explicitly listed in `ALLOWED_INTERNAL_PARTNER_HOSTS`), and trips a per-partner circuit breaker (`closed → open → half_open → closed`). Manage partners with `unseen-api partner create|list|enable|disable|rotate-secret|reset-circuit`.
+- **Zero-upload CI & CSP:** `web/public/_headers` sets a strict Cloudflare Pages CSP (`connect-src` pinned to the exact API origin at build time via `VITE_API_URL`), and `.github/workflows/ci.yml` runs `web/scripts/zero-upload-check.mjs` in headless Chromium to prove no image bytes, base64 payload, or filename leave `/intake`.
 - Jobs on the dead-letter list keep their fingerprint until someone clears the list. The 30-day deletion only cleans PostgreSQL.
 - The mock platform keeps its blocklist in memory and reloads it from the API on start. That list holds only sandbox cases, so approved intake cases are missing from it after a restart. Webhook history (`seen` idempotency keys) is not reloaded.
 

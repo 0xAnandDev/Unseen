@@ -108,10 +108,24 @@ JWT_REVIEWER_KEY=<a sixth secret, made the same way; required, the API won't sta
 **Variables**
 ```
 REDIS_URL=${{Redis.REDIS_URL}}
+API_INTERNAL_URL=http://${{api.RAILWAY_PRIVATE_DOMAIN}}:8080
+INTERNAL_TOKEN=${{shared.INTERNAL_TOKEN}}
+ALLOWED_INTERNAL_PARTNER_HOSTS=mock-platform.railway.internal
+ALLOW_INSECURE_PARTNER_URLS=false
+WORKER_CIRCUIT_THRESHOLD=5
+WORKER_CIRCUIT_COOLDOWN_SECS=60
 WEBHOOK_SECRET=${{shared.WEBHOOK_SECRET}}
 PLATFORM_WEBHOOK_URL=http://${{mock-platform.RAILWAY_PRIVATE_DOMAIN}}:9000/webhooks/unseen
 ```
-Optional tuning: `WORKER_LEASE_MS` (default `30000`, minimum `20000` so leases always exceed the 10 s HTTP timeout) and `WORKER_REAP_INTERVAL_MS` (default `5000`). In-flight jobs live in `unseen:processing` with lease expiries in `unseen:leases`; expired leases are re-queued on startup and every reap interval.
+Optional tuning: `WORKER_LEASE_MS` (default `30000`, minimum `20000` so leases always exceed the 10 s HTTP timeout) and `WORKER_REAP_INTERVAL_MS` (default `5000`). In-flight jobs live in `unseen:processing` (or `<prefix>:partner:<id>:processing` in federation mode) with lease expiries in `*:leases`; expired leases are re-queued on startup and every reap interval.
+
+For multi-partner federation, set `ALLOWED_INTERNAL_PARTNER_HOSTS=mock-platform.railway.internal` on both `api` and `worker` so internal `mock-platform` URLs pass outbound SSRF checks without relaxing checks for any other partner. Register additional partners via Railway SSH:
+
+```powershell
+railway ssh -s api -- sh -c "unseen-api partner create --slug partner-a --display-name 'Partner A' --webhook-url https://partner-a.example.org/webhooks/unseen"
+```
+
+Commands: `create`, `list`, `enable`, `disable`, `rotate-secret`, `reset-circuit`. Secrets are read from stdin or `UNSEEN_PARTNER_SECRET` (never CLI flags) and encrypted with `COMPLAINT_ENC_KEY` under context `unseen/partner-secret`.
 
 ### `mock-platform`
 

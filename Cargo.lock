@@ -2555,6 +2555,7 @@ dependencies = [
  "mock-platform",
  "rand 0.9.5",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

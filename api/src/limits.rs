@@ -301,6 +301,8 @@ mod tests {
                 Standard,
             ),
             (Method::GET, "/api/review/audit", Standard),
+            (Method::GET, "/api/review/partners", Standard),
+            (Method::POST, "/api/partners/{slug}/callbacks", Standard),
             (Method::GET, "/api/cases/me", CaseAccess),
             (Method::GET, "/api/cases/me/status", CaseAccess),
             (Method::POST, "/api/cases/me/submit", CaseAccess),

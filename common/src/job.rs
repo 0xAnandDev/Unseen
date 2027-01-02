@@ -50,6 +50,12 @@ pub struct Job {
     pub payload: WebhookPayload,
     #[serde(default)]
     pub attempt: u32,
+    /// Target partner for federated per-partner queues (`None` in legacy single-partner mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_id: Option<Uuid>,
+    /// Row in `partner_deliveries` for status reporting (`None` in legacy single-partner mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<Uuid>,
 }
 
 impl Job {
@@ -64,11 +70,19 @@ impl Job {
                 occurred_at: Utc::now(),
             },
             attempt: 0,
+            partner_id: None,
+            delivery_id: None,
         }
     }
 
     pub fn with_version(mut self, event_version: i64) -> Self {
         self.payload.event_version = event_version;
+        self
+    }
+
+    pub fn for_delivery(mut self, partner_id: Uuid, delivery_id: Uuid) -> Self {
+        self.partner_id = Some(partner_id);
+        self.delivery_id = Some(delivery_id);
         self
     }
 }

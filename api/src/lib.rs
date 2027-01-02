@@ -18,6 +18,7 @@ pub mod limits;
 pub mod ncrp;
 pub mod openapi;
 pub mod outbox;
+pub mod partners;
 pub mod reports;
 pub mod retention;
 pub mod review;
@@ -261,6 +262,11 @@ pub fn app(state: AppState) -> Router {
         .route("/review/cases/{case_number}", get(review::get_case))
         .route("/review/cases/{case_number}/decision", post(review::decide))
         .route("/review/audit", get(review::list_audit))
+        .route("/review/partners", get(partners::review_list_partners))
+        .route(
+            "/partners/{slug}/callbacks",
+            post(partners::partner_callback),
+        )
         .route("/openapi.json", get(openapi::openapi_json))
         // `route_layer`: only matched routes are counted, and the route is known.
         .route_layer(middleware::from_fn_with_state(limits, limits::enforce));
@@ -281,6 +287,15 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(routes::health))
         .route("/internal/active-hashes", get(routes::active_hashes))
+        .route("/internal/partners", get(partners::internal_list_partners))
+        .route(
+            "/internal/partners/{partner_id}/delivery-config",
+            get(partners::internal_delivery_config),
+        )
+        .route(
+            "/internal/deliveries/{delivery_id}/status",
+            post(partners::internal_report_status),
+        )
         .nest("/api", api)
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
