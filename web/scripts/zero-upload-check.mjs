@@ -172,22 +172,15 @@ async function main() {
 
     await page.goto(`${baseUrl}/intake`, { waitUntil: "networkidle" });
 
-    // Step 1: confirm age = over 18, active threat = no, accept terms.
-    const radios = page.locator('input[type="radio"]');
-    const over18 = page.getByLabel(/No, everyone shown was 18 or older/i);
-    if (await over18.count()) {
-      await over18.check();
-    } else if ((await radios.count()) > 0) {
-      await radios.first().check();
-    }
-    const noThreat = page.getByLabel(/No/i).last();
-    if (await noThreat.count()) await noThreat.check();
-    const agree = page.getByRole("button", { name: /Agree & continue/i });
-    if (await agree.count()) await agree.click();
+    // Step 1: confirm age = 18 or older, select country, threat = no, accept terms.
+    await page.getByRole("radio", { name: /No, everyone was 18 or older/i }).check();
+    await page.locator("#safety-country").selectOption("in");
+    await page.getByRole("radio", { name: /^No$/i }).check();
+    await page.getByRole("button", { name: /Agree & continue/i }).click();
 
-    // Step 2: attach the canary PNG file and verify on-device PDQ hashing.
-    const fileInput = page.locator('input[type="file"]').first();
-    await fileInput.waitFor({ timeout: 10_000 });
+    // Step 2: attach the canary PNG file (`input[type="file"]` is visually hidden inside `.picker`).
+    const fileInput = page.locator('input[type="file"][accept*="image"]').first();
+    await fileInput.waitFor({ state: "attached", timeout: 10_000 });
     await fileInput.setInputFiles({
       name: CANARY_FILENAME,
       mimeType: "image/png",

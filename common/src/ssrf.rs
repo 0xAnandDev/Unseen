@@ -131,17 +131,13 @@ fn looks_like_obfuscated_ipv4(host: &str) -> bool {
         return true;
     }
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 4
+    parts.len() <= 4
         && parts.iter().all(|p| {
             !p.is_empty()
                 && (p.starts_with("0x")
                     || p.starts_with("0X")
                     || p.bytes().all(|b| b.is_ascii_digit()))
         })
-    {
-        return true;
-    }
-    false
 }
 
 /// Validate URL syntax, scheme, and (if the host is an IP literal) its IP class.
