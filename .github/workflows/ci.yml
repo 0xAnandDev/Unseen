@@ -69,6 +69,11 @@ jobs:
         run: npm test
       - name: Type check and production build
         run: npm run build
+      - name: Zero-upload browser egress check
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+          node scripts/zero-upload-check.mjs
 
   docker:
     name: Docker images build

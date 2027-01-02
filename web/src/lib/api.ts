@@ -184,6 +184,18 @@ export interface CaseView {
   created_at: string;
 }
 
+export type PartnerDeliveryState = "queued" | "sent" | "acknowledged" | "matched" | "removed" | "failed";
+
+export interface PartnerCaseStatus {
+  partner_name: string;
+  state: PartnerDeliveryState;
+  updated_at: string;
+}
+
+export interface CaseStatusView extends CaseView {
+  partners: PartnerCaseStatus[];
+}
+
 /** Why a reviewer rejected a case. The person sees its wording, never the reviewer's own note. */
 export type RejectionCode = "possible_minor" | "not_authorized" | "not_intimate" | "unclear" | "misuse" | "other";
 
@@ -229,6 +241,9 @@ export const startCaseSession = (caseNumber: string, recoveryPin: string) =>
 
 /** GET /api/cases/me: the signed-in case. */
 export const getMyCase = (token: string) => call<CaseDetails>("/api/cases/me", bearer(token, "GET"));
+
+/** GET /api/cases/me/status: the case's status plus truthful per-partner delivery/outcome states. */
+export const getMyCaseStatus = (token: string) => call<CaseStatusView>("/api/cases/me/status", bearer(token, "GET"));
 
 /** POST /api/cases/me/submit: submitted -> pending_review. */
 export const submitMyCase = (token: string) => call<CaseView>("/api/cases/me/submit", bearer(token, "POST"));
@@ -510,6 +525,29 @@ export interface AuditPage {
   next_before_id: number | null;
 }
 
+export interface PartnerHealthView {
+  id: string;
+  slug: string;
+  display_name: string;
+  is_sandbox: boolean;
+  enabled: boolean;
+  protocol_version: string;
+  supported_algorithms: string[];
+  circuit_state: "closed" | "open" | "half_open";
+  consecutive_failures: number;
+  circuit_opened_at: string | null;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  last_error: string | null;
+  pending_count: number;
+  dispatched_count: number;
+  acknowledged_count: number;
+  failed_count: number;
+  dead_lettered_count: number;
+  removed_outcomes: number;
+  matched_outcomes: number;
+}
+
 /** POST /api/auth/reviewer-session: sign in with username, password and optional TOTP code. */
 export const startReviewerSession = (username: string, password: string, totpCode?: string) => {
   const payload: { username: string; password: string; totp_code?: string } = { username, password };
@@ -547,3 +585,7 @@ export const getReviewAudit = (token: string, opts: { limit?: number; beforeId?:
   if (opts.beforeId != null) params.set("before_id", String(opts.beforeId));
   return call<AuditPage>(`/api/review/audit?${params.toString()}`, bearer(token, "GET"));
 };
+
+/** GET /api/review/partners: read-only partner health and circuit-breaker view (senior_reviewer and auditor). */
+export const getReviewPartners = (token: string) =>
+  call<PartnerHealthView[]>("/api/review/partners", bearer(token, "GET"));

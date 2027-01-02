@@ -21,6 +21,7 @@ import {
 } from "../lib/review";
 import { AuditPanel } from "./AuditPanel";
 import { CasePanel } from "./CasePanel";
+import { PartnersPanel } from "./PartnersPanel";
 import { useReviewerSession, type ReviewerSession } from "./ReviewerSession";
 import { Time } from "./Time";
 
@@ -29,7 +30,7 @@ interface Message {
   text: string;
 }
 
-type Tab = "queue" | "audit";
+type Tab = "queue" | "audit" | "partners";
 
 export function Console({ session }: { session: ReviewerSession }) {
   const { withToken, signOut } = useReviewerSession();
@@ -210,6 +211,15 @@ export function Console({ session }: { session: ReviewerSession }) {
               >
                 Queue metadata
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "partners"}
+                className={`btn small${tab === "partners" ? " primary" : ""}`}
+                onClick={() => setTab("partners")}
+              >
+                Partners
+              </button>
             </>
           ) : (
             <>
@@ -231,6 +241,15 @@ export function Console({ session }: { session: ReviewerSession }) {
               >
                 Audit log
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "partners"}
+                className={`btn small${tab === "partners" ? " primary" : ""}`}
+                onClick={() => setTab("partners")}
+              >
+                Partners
+              </button>
             </>
           )}
         </div>
@@ -249,6 +268,8 @@ export function Console({ session }: { session: ReviewerSession }) {
         />
       ) : tab === "audit" && auditAllowed ? (
         <AuditPanel />
+      ) : tab === "partners" && auditAllowed ? (
+        <PartnersPanel />
       ) : (
         <>
           <div className="step">{inspectAllowed ? "Pending review" : "Read-only queue metadata"}</div>

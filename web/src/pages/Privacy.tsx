@@ -204,11 +204,18 @@ export default function Privacy() {
 
             <h2>Who we share it with</h2>
             <p>
-              Fingerprints are sent to partner platforms over signed webhooks in two situations: straight away for
-              sandbox cases, and for cases you file yourself only once a reviewer has approved them. For now the only
-              partner platform is the demo platform that runs alongside this site. Your answers and incident details are
-              never sent to a platform. Nothing is sold or shared with anyone else, and the site has no analytics or advertising
-              trackers. Fonts are served from this site, not from a third party.
+              Fingerprints are routed to eligible partner platforms over signed webhooks, each with its own encrypted
+              HMAC signing key and isolated delivery queue: sandbox cases go only to sandbox partners, and real cases
+              go to enabled production partners only after review approval (two distinct approvals for active-threat
+              cases). For now the only partner platform is the demo platform that runs alongside this site.
+            </p>
+            <p>
+              Partners can send signed outcome callbacks containing only the event ID, status (<code>acknowledged</code>,{" "}
+              <code>matched</code>, <code>removed</code>, or <code>no_match</code>), and timestamp — no personal details
+              or free text. Your case page clearly distinguishes <strong>Acknowledged (received hash)</strong> from{" "}
+              <strong>Content removed</strong>. Your answers and incident details are never sent to a platform. Nothing
+              is sold or shared with anyone else, and the site has no analytics or advertising trackers. Fonts are served
+              from this site, not from a third party.
             </p>
             <p>
               Like any website, our hosting providers (Cloudflare for this site, Railway for the API) may keep standard
